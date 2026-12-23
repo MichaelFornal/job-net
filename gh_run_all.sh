@@ -4,7 +4,8 @@
 # file, so re-running only redoes missing/failed items). Detach with nohup —
 # plain background tasks in this environment get killed mid-run.
 # Progress: gh_pipeline.status + per-stage gh_<stage>.out logs.
-cd /Users/michaelfornal/Documents/jb || exit 1
+. "$(dirname "$0")/detach_self.sh"   # nohup'd? outlive the launching session (see file)
+cd "$(dirname "$0")" || exit 1
 
 run_stage() { # <script.py> <tag> <max_attempts>
   local SCRIPT=$1 TAG=$2 MAX=$3 i=0 rc=1

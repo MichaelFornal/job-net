@@ -49,10 +49,15 @@ if ROOT not in sys.path:
 # The aggregator list is startup_build's, not a second copy that drifts from
 # it.  These sources republish other boards' postings: they are still real jobs,
 # they just go behind the employer-direct rows in every queue.
-try:
-    from startup_build import EXCL_SRC as AGGREGATORS
-except ImportError:                                   # pragma: no cover
-    AGGREGATORS = set()
+#
+# REPUBLISHER_SRC, not EXCL_SRC.  EXCL_SRC only denies a startup TIER and names
+# Workday, Oracle, iCIMS and ADP, which are employer ATSes; read as an aggregator
+# list it put 12,774 undecided employer-direct rows behind every genuine repost.
+from startup_build import REPUBLISHER_SRC as _REPUBLISHER_SRC  # noqa: E402
+
+# NLX, Built In and Wellfound re-list employer postings.  `simplify` is not here:
+# its apply_url is the employer's own ATS.
+AGGREGATORS = _REPUBLISHER_SRC | {"nlx", "builtin", "wellfound"}
 
 # 21 days was a display window that got read as supply. On 2026-08-09 the AI lane showed
 # zero undecided band-1/2 rows and that was recorded as "the AI lane is exhausted" -- but the

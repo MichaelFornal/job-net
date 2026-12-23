@@ -13,7 +13,7 @@
 #   * ma_remote_build BEFORE triage_chain      — the chain cannot load without its CSV
 #   * ANALYZE         AFTER  the load          — no sqlite_stat1 makes the partial
 #                                                indexes inert (lane menu 2.7s -> 12.8s)
-cd /Users/michaelfornal/Documents/jb || exit 1
+cd "$(dirname "$0")" || exit 1
 set -x
 
 echo "=== STARTUP_BOARDS $(date -u +%T) ==="

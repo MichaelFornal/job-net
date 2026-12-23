@@ -34,6 +34,7 @@ import sys
 import time
 
 import requests
+import candidates_common as cnd
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SMOKE = int(os.environ.get("SMOKE") or 0)
@@ -151,6 +152,7 @@ def main(argv=None):
     rows = sorted(cands)
     cols = ["slug", "company", "batch", "stage", "team_size", "industry",
             "subindustry", "regions", "website", "status", "sources"]
+    _prev = cnd.snapshot(OUT_CSV)
     with open(OUT_CSV, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(cols)
@@ -159,6 +161,7 @@ def main(argv=None):
             w.writerow([slug] + [d.get(c, "") for c in cols[1:-1]]
                        + ["|".join(sorted(srcs.get(slug, ())))])
 
+    cnd.readmit(OUT_CSV, _prev, ('slug',))
     tmp = COMPANIES_JSON + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({s: cands[s] for s in rows}, f)

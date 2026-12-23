@@ -78,6 +78,14 @@ HOW A DEAD WORKDAY TENANT LIES TO YOU  (rule 2 — all four measured)
      all (that would be an edge/WAF block) -> transient, board stays PENDING.
      Same rule for 429: a JSON errorCode means the app refused us, anything
      else means the edge did.
+  5. HTTP 401 {"errorCode":"HTTP_401","message":"Unable to verify credentials
+     for system account 39$76"} — measured 2026-10-10 on the only two boards
+     every run since 09-28 reported as "unreachable" (ascentsolutions.wd1/
+     External, arctera.wd501/Arctera).  The tenant's anonymous careers account
+     is switched off: the same app-level JSON refusal as lie #4, so DEAD.
+     Before this branch existed a 401 fell through to the generic retry,
+     burned 5 tries, ended err:, was re-queued by the next run, and kept the
+     step exiting 1 forever.  A 401 WITHOUT the envelope stays transient.
 
   Measured liveness on 470 probe requests over 3 random samples: 269/272 of the
   (tenant,site) rows answer 200-with-JSON.  This tenant list is very clean, so
@@ -138,10 +146,13 @@ import sys
 import threading
 import time
 from datetime import date, timedelta
+from urllib.parse import unquote
 
 import requests
 
 import contract_common as cc
+import state_refresh
+
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 # WD_PFX names a throwaway generation of the output/state/ledger triple so a
@@ -361,6 +372,9 @@ def post_jobs(s, pod, url, body):
             raise Dead("422-no-such-tenant-on-pod")     # lie #2
         if code == 404 and ec:
             raise Dead("404-no-such-site")              # lie #3
+        if code == 401 and ec:
+            # lie #5 — the tenant's anonymous system account is disabled.
+            raise Dead("401-%s-auth-required" % ec)
         if code == 403 and ec:
             # lie #4 — S22 "permission denied".  An APP-level refusal, i.e. the
             # site is closed to anonymous visitors.  Not throttling: do NOT
@@ -370,6 +384,11 @@ def post_jobs(s, pod, url, body):
             # Deterministic rejection of a request shape that is identical for
             # every other board on the platform.  Retrying cannot change it.
             raise Dead("400-request-rejected")
+        if code == 410:
+            # 410 Gone is the server saying permanently, envelope or not.  It
+            # fell to the generic retry branch, so a retired site (aah|wd1,
+            # 2026-11-09) cost 4 attempts and an "unreachable" line every run.
+            raise Dead("410-gone")
         if code in (429, 503, 502, 504, 408, 500) or code == 403:
             # Reaching here means either a real 429 or a status with NO Workday
             # error envelope — i.e. it came from the edge, not the app.  That
@@ -379,7 +398,9 @@ def post_jobs(s, pod, url, body):
         else:
             last = "HTTP %d" % code
         time.sleep(2 * (attempt + 1))
-    raise Transient("%s: %s" % (url, last))
+    # Status FIRST: the state file keeps a capped prefix of this, and with the
+    # URL leading, the cap cut off the only part that says why.
+    raise Transient("%s @ %s" % (last, url))
 
 
 # ---- normalization ---------------------------------------------------------
@@ -439,7 +460,7 @@ def ledger_posted(key, txt):
 
 
 _REMOTE_RX = re.compile(r"\b(fully\s+)?remote\b|\bvirtual\b|\bwork\s+from\s+home\b|"
-                        r"\btelecommut", re.I)
+                        r"\btelecommut|\btelework|\bwfh\b|\bhome[- ]based\b", re.I)
 _HYBRID_RX = re.compile(r"\bhybrid\b|\bflex(ible)?\b", re.I)
 _ONSITE_RX = re.compile(r"\bon[\s-]?site\b|\bin\s+office\b|\bin[\s-]office\b|"
                         r"\bfield\b", re.I)
@@ -471,49 +492,15 @@ def work_mode_of(remote_type, loc_text):
     return "", False
 
 
-_SITE_NOISE = {
-    "external", "internal", "site", "sites", "careers", "career", "jobs",
-    "job", "search", "portal", "ext", "int", "global", "corporate", "opening",
-    "openings", "opportunities", "apply", "applicant", "candidate", "talent",
-    "recruiting", "recruitment", "hiring", "gateway", "cx", "www", "main",
-    "public", "default", "home", "careersite", "jobsite", "employment",
-    "workday", "wd", "page", "board", "new", "live", "prod", "en", "us",
-    "experienced", "professional", "hourly", "rec",
-}
-_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+from workday_names import (CHANNEL_SITE_WORDS, _SITE_NOISE, _CAMEL,  # noqa: E402
+                           channel_names, company_of as _company_of)
+
+_CHANNELS = frozenset()     # set once by main() from the boards it will fetch
 
 
-def company_of(tenant, site):
-    """Best-effort display name.  Workday exposes no company field anywhere in
-    the CXS payload and the only cheap alternative — the site's own HTML — is
-    an empty SPA shell with an empty <title>.  The SITE id is usually the
-    company ('Northrop_Grumman_External_Site', 'WalmartExternal'), so it is
-    mined first and the tenant id is the fallback."""
-    raw = _CAMEL.sub(" ", site or "")
-    toks = [t for t in re.split(r"[\s_\-.]+", raw) if t]
-    keep = []
-    for t in toks:
-        if t.lower() in _SITE_NOISE or t.isdigit():
-            continue
-        # Sites glue the noise on ('alliancebernsteincareers',
-        # 'targetcareers'), so strip a trailing noise word when what is left
-        # is still a plausible name.
-        for noise in ("careers", "career", "external", "jobs", "careersite"):
-            if len(t) > len(noise) + 2 and t.lower().endswith(noise):
-                t = t[:-len(noise)]
-                break
-        keep.append(t)
-    if keep and max(len(t) for t in keep) >= 3:
-        name = " ".join(keep)
-    else:
-        name = _CAMEL.sub(" ", tenant or "").replace("-", " ").replace("_", " ")
-    name = re.sub(r"\s+", " ", name).strip()
-    if not name:
-        return tenant
-    # Leave existing capitalisation alone for acronyms (RTX, NGC, BMC); only
-    # title-case tokens that arrived all-lower.
-    return " ".join(t if (t.isupper() or not t.islower()) else t.capitalize()
-                    for t in name.split())
+def company_of(tenant, site, channel_names=None):
+    return _company_of(tenant, site,
+                       _CHANNELS if channel_names is None else channel_names)
 
 
 # Workday serves the same CXS API on two host shapes, and they differ in WHERE
@@ -548,6 +535,18 @@ def wd_urls(tenant, pod, site, domain=None):
             "%s/%s" % (root, site))
 
 
+def slug_location(external_path):
+    """Primary location from a Workday job path: the first segment after
+    /job/, URL-decoded, hyphen runs collapsed to one space.  "" when the path
+    has no /job/<seg>/ (multi-location postings carry "N Locations" in
+    locationsText, but the URL still names the primary one)."""
+    m = re.search(r"/job/([^/]+)/", external_path or "")
+    if not m:
+        return ""
+    seg = unquote(m.group(1))
+    return re.sub(r"[-\s]+", " ", seg).strip()
+
+
 def norm_row(p, tenant, pod, site, company, board_url, domain=None):
     path = p.get("externalPath") or ""
     if not path:
@@ -569,6 +568,10 @@ def norm_row(p, tenant, pod, site, company, board_url, domain=None):
     jid = (tail.rsplit("_", 1)[-1] or tail) if "_" in tail else tail
     loc = (p.get("locationsText") or "").strip()
     mode, remote = work_mode_of(p.get("remoteType"), loc)
+    if cc.placeholder_location(loc):
+        slug = slug_location(path)
+        if slug:
+            loc = slug + (" (%s)" % loc if loc else "")
     posted = ledger_posted("%s:%s" % (tenant, jid), p.get("postedOn"))
     return cc.row(
         source=SOURCE, source_type="ats", company=company, title=title,
@@ -737,7 +740,7 @@ def fetch_board(rec):
     # tenants/workday.csv keeps its exact behaviour.
     domain = (rec.get("wd_domain") or JOBS_DOMAIN).strip() or JOBS_DOMAIN
     url, board_url = wd_urls(tenant, pod, site, domain)
-    company = company_of(tenant, site)
+    company = company_of(tenant, site, _CHANNELS)
     s = requests.Session()
     s.headers.update({"User-Agent": cc.UA, "Accept": "application/json",
                       "Content-Type": "application/json"})
@@ -767,16 +770,26 @@ def work(rec):
             rows = fetch_board(rec)
         except Dead as e:
             with _lock:
-                _state[key] = "dead:%s" % e.reason
-                _counts["dead"] += 1
-                _dead_reasons[e.reason] = _dead_reasons.get(e.reason, 0) + 1
+                if e.reason == "200-html-shell":
+                    # F8: an HTML shell on first sight is a wrong pod or a bad
+                    # moment as often as a dead tenant.  Dead only on a second
+                    # shell >= 24h after the first (pending until then).
+                    mark = state_refresh.second_strike(_state.get(key), e.reason, state_refresh.now_iso())
+                else:
+                    mark = state_refresh.dead_mark(e.reason, state_refresh.now_iso())
+                _state[key] = mark
+                if mark.startswith("pending:"):
+                    _counts["err"] += 1     # re-probed next run; not an rc=1 "unreachable"
+                else:
+                    _counts["dead"] += 1
+                    _dead_reasons[e.reason] = _dead_reasons.get(e.reason, 0) + 1
             return
         except Transient as e:
             with _lock:
                 # NOT recorded done and NOT recorded dead: absent-ish state so
                 # the next run retries it.  err: entries are treated as pending
                 # by main().
-                _state[key] = "err:%s" % str(e)[:60]
+                _state[key] = "err:%s" % str(e)[:160]
                 _counts["err"] += 1
                 _failed_now.add(key)
             return
@@ -803,17 +816,38 @@ def load_boards():
     with open(TENANTS_CSV, newline="", encoding="utf-8") as f:
         rows = [r for r in csv.DictReader(f)
                 if r.get("tenant") and r.get("wd_host") and r.get("site")]
-    # (tenant, pod, site) is the unit of work; the CSV is already one row per
-    # unit but guard against duplicates so no board is fetched twice.
-    seen, out = set(), []
+    # (tenant, pod, site) is the unit of work, and it is CASE-INSENSITIVE.
+    # Measured 2026-10-10: cvshealth/wd1 answers CVS_Health_Careers and
+    # cvs_health_careers with the same total (18,794) and the same postings,
+    # and the CSV carried 1,900 such case-only twins (1,884 groups out of
+    # 8,266 rows) because the master holds apply URLs in both spellings.  Every
+    # twin was fetched in full -- the big tenants twice over -- which was
+    # roughly a third of this pipe's runtime.  Nothing is lost by keeping one:
+    # all_jobs_build keys workday on (tenant, job id), not on the site.
+    #
+    # Keep the spelling with the most corpus rows; on a tie prefer the one
+    # that is not all-lowercase (it is the form Workday itself publishes).
+    def rank(r):
+        try:
+            n = int(r.get("n_rows") or 0)
+        except ValueError:
+            n = 0
+        return (n, r["site"] != r["site"].lower())
+
+    best, order = {}, []
     for r in rows:
-        k = (r["tenant"], r["wd_host"], r["site"],
-             r.get("wd_domain") or JOBS_DOMAIN)
-        if k in seen:
-            continue
-        seen.add(k)
-        out.append(r)
-    return out
+        k = (r["tenant"].lower(), r["wd_host"].lower(), r["site"].lower(),
+             (r.get("wd_domain") or JOBS_DOMAIN).strip().lower() or JOBS_DOMAIN)
+        if k not in best:
+            order.append(k)
+            best[k] = r
+        elif rank(r) > rank(best[k]):
+            best[k] = r
+    collapsed = len(rows) - len(order)
+    if collapsed:
+        print("  collapsed %d case-duplicate boards (%d rows -> %d boards)"
+              % (collapsed, len(rows), len(order)), flush=True)
+    return [best[k] for k in order]
 
 
 def dedupe_out():
@@ -923,8 +957,26 @@ def main():
         if isinstance(st, str) and (st == "done" or st.startswith("dead:")):
             continue
         todo.append(b)
+    global _CHANNELS
+    _CHANNELS = channel_names((b["tenant"], b["site"]) for b in boards)
     random.seed(int(os.environ.get("WD_SEED") or 20260728))
     random.shuffle(todo)
+    if not SLICE:
+        # BIGGEST FIRST.  A giant tenant pages up to PAGE_CAP sequentially on
+        # ONE worker, so a shuffle that drew one late made the whole run wait
+        # on it: the last ~100 boards took 18-27 min every run (10-09: 96
+        # boards over the final 1,587s).  Starting them first lets the
+        # thousands of small boards fill the other workers meanwhile.  The
+        # shuffle above stays as the tiebreak so pods are still interleaved.
+        # n_rows is the corpus count from tenants/workday.csv -- a proxy, but
+        # the giants are giants on every measure.  WD_SLICE keeps the pure
+        # shuffle: a slice is meant to be a fair sample, not the biggest N.
+        def size(b):
+            try:
+                return int(b.get("n_rows") or 0)
+            except ValueError:
+                return 0
+        todo.sort(key=size, reverse=True)       # stable: ties keep the shuffle
     if SLICE and len(todo) > SLICE:
         todo = todo[:SLICE]
         print("  SLICE: %d boards of %d pending (shuffled, so a fair sample)"
@@ -987,6 +1039,12 @@ def main():
     if _failed_now:
         print("%d boards unreachable — still PENDING, re-run to retry"
               % len(_failed_now), flush=True)
+        # Name them.  A bare count hid that the same two boards failed the
+        # same deterministic way for weeks (lie #5 in the header).
+        for k in sorted(_failed_now)[:20]:
+            print("  unreachable: %s  %s" % (k, _state.get(k, "")), flush=True)
+        if len(_failed_now) > 20:
+            print("  ... and %d more" % (len(_failed_now) - 20), flush=True)
         return 1
     return 0
 

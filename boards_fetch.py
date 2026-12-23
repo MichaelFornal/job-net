@@ -24,12 +24,14 @@ their APIs carry tens of thousands of postings, nearly all of them remote.
 run_all.py passes the flag; a bare run stays contract-only for the legacy
 Contract_Gigs workbooks.
 """
+import fcntl
 import json
 import os
 import time
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import defusedxml.ElementTree as ET  # hardened against XXE / billion-laughs
+import requests
 
 import contract_common as cc
 
@@ -38,27 +40,44 @@ KEEP_ALL = os.environ.get("BOARDS_KEEP_ALL") == "1"
 CLASSIFY = cc.classify_any if KEEP_ALL else cc.classify
 OUT = os.path.join(cc.NORM_DIR,
                    "boards_all.jsonl" if KEEP_ALL else "boards.jsonl")
-# Depth caps.  Contract-only mode keeps ~1 row in 20, so a deep crawl bought
-# almost nothing and the old caps were sized for that; KEEP_ALL keeps every
-# row, so depth is now the only thing bounding the haul.
-# 100000 -> 250000 for KEEP_ALL: the board OVERTOOK the cap.  himalayas
-# reported totalCount=100431 on 2026-08-19, so the ceiling was already below
-# the corpus and every run silently dropped the tail.  A cap that tracks a
-# growing board needs headroom, not a round number that happens to match it.
-HIMALAYAS_MAX_OFFSET = int(os.environ.get("HIMALAYAS_MAX_OFFSET")
-                           or (250000 if KEEP_ALL else 12000))
-# Resume knob: the writer APPENDS and himalayas keeps no per-offset state, so
-# picking up where a capped run stopped needs an explicit start rather than a
-# re-run (which would duplicate every row already collected).
-HIMALAYAS_START_OFFSET = int(os.environ.get("HIMALAYAS_START_OFFSET") or 0)
-# How many CONSECUTIVE blocked answers (406/429/5xx/transport) end the walk.
-# Deliberately far above the 5-empty-page rule: an empty page is evidence about
-# the feed, a blocked one is evidence about us.  12 tries with the capped
-# back-off below is ~20 minutes of patience at one offset before giving up.
-HIMALAYAS_BLOCK_TRIES = int(os.environ.get("HIMALAYAS_BLOCK_TRIES") or 12)
-# Below this fraction of a board's own totalCount, the run is INCOMPLETE and
-# says so in its last line -- run_all surfaces that line as the step summary.
+
+# ---- himalayas: a resumable CURSOR walk (rewritten 2026-11-12) -------------
+# The offset walk this replaced could not finish the board any more: the
+# 2026-11-12 runs stopped at 51%, 27% and 11% of totalCount on 429s, and every
+# stop was a loss because run_all truncates boards_all.jsonl before the step.
+# Three facts from https://himalayas.app/docs/remote-jobs-api fix it:
+#   * ?cursor= (since 2026-08-21) is keyset pagination on pubDate: it "will
+#     never return the same job twice" (offset repeated ~25% of pages under
+#     churn) and a saved cursor is still valid days later, so a walk RESUMES.
+#   * Unkeyed callers "share one public allowance with every other caller" --
+#     that is why the 429s land at random depths.  A free key gets its own
+#     60/min and 10,000/UTC day; a full walk is ~6,000 requests.
+#   * Answers served from Cloudflare's cache are free and do not count, and
+#     cursor pages are mostly cache HITs (s-maxage=7200), so only MISSes pace.
+# Walk state lives in a dot-dir (outside every contract_norm/*.jsonl glob).
+HIMALAYAS_API = "https://himalayas.app/jobs/api"
+HIMALAYAS_DIR = os.environ.get("HIMALAYAS_WALK_DIR") or os.path.join(
+    cc.NORM_DIR, ".himalayas_walk")
+# Wall-clock budget for the whole himalayas step; the walk pauses (and resumes
+# next run) when it runs out.  A full keyed walk now takes ~95 min (~1.05 s a request), so it spans ~2 runs at 60.
+HIMALAYAS_BUDGET_MIN = float(os.environ.get("HIMALAYAS_BUDGET_MIN") or 150)
+# Continuous blocked time (429/5xx/transport) before the walk pauses.  Pausing
+# costs nothing now -- the cursor is saved and unreached rows are carried.
+HIMALAYAS_BLOCK_MAX_MIN = float(os.environ.get("HIMALAYAS_BLOCK_MAX_MIN") or 30)
+# Spacing after an answer that reached the origin (60/min is the keyed and the
+# documented unkeyed rate) and after a free cache answer.
+HIMALAYAS_SLEEP = float(os.environ.get("HIMALAYAS_SLEEP") or 1.05)
+HIMALAYAS_HIT_SLEEP = float(os.environ.get("HIMALAYAS_HIT_SLEEP") or 0.05)
+# Backstop only: an unfinished walk older than this starts over from the head.
+HIMALAYAS_WALK_MAX_AGE_H = float(os.environ.get("HIMALAYAS_WALK_MAX_AGE_H")
+                                 or 168)
+# Loop guard (~6,000 pages today); not a depth cap.
+HIMALAYAS_MAX_PAGES = int(os.environ.get("HIMALAYAS_MAX_PAGES") or 30000)
+# Below this fraction of totalCount (distinct jobs walked), a FINISHED walk is
+# still reported INCOMPLETE -- run_all surfaces the last line as the summary.
 HIMALAYAS_MIN_COVERAGE = float(os.environ.get("HIMALAYAS_MIN_COVERAGE") or 0.9)
+HIMALAYAS_KEY_FILE = os.environ.get("HIMALAYAS_API_KEY_FILE") or \
+    os.path.expanduser("~/.config/jb/himalayas_api_key")
 
 # Boards that ended short of their own advertised total.  A silently-truncated
 # board looked exactly like a healthy one before 2026-08-25.
@@ -242,101 +261,441 @@ def do_remoteok(s, out):
           flush=True)
 
 
-def do_himalayas(s, out):
-    # limit= is silently IGNORED (limit=50/100/500/1000 all answer with
-    # limit:20 and 20 rows), so offset in steps of 20 is the only paginator and
-    # the full board is ~4,750 requests.  totalCount is the real ceiling —
-    # 95,055 measured 2026-07-28, against the 38,440 an earlier run stopped at
-    # because it treated ONE short page as the end of the feed.  A short page
-    # mid-feed is normal here (expired postings are filtered out of a page
-    # after the count is computed), so only an EMPTY page ends the walk, and
-    # even then only after a retry.
-    # himalayas.app 429s at roughly 3,500 rows in when paged flat out, so the
-    # walk is paced AND retries the SAME offset on an empty answer.  Retrying
-    # the same offset is the part that matters: jsn() cannot distinguish "429"
-    # from "no more jobs" in its return value, so advancing the offset on an
-    # empty page would silently drop 20 live postings per rate-limit hit.
-    n = 0
-    off = HIMALAYAS_START_OFFSET
-    total = None
-    tries = 0          # consecutive genuinely-empty pages (HTTP 200, jobs: [])
-    blocked = 0        # consecutive throttled/errored answers
-    throttled = 0      # total, for the summary
-    stopped = ""
-    err = {}
-    while off < HIMALAYAS_MAX_OFFSET:
-        d = jsn(s, "https://himalayas.app/jobs/api"
-                   f"?limit=20&offset={off}", err_out=err)
-        if total is None and d.get("totalCount"):
-            total = int(d["totalCount"])
-            print(f"    himalayas totalCount={total}", flush=True)
-        if err:
-            # A THROTTLE IS NOT THE END OF THE FEED.  Until 2026-08-25 a 406 or
-            # 429 fell through to the empty-page counter below, so five blocked
-            # answers in a row ended the walk and the run still printed DONE and
-            # exited 0.  On 2026-08-24 that stopped himalayas at offset 19,200 of
-            # totalCount 103,859 -- 67,209 rows, which was the ENTIRE boards_all
-            # delta that run, and boards_all is truncate-and-rewrite so there was
-            # no carry-forward to soften it.  Blocked answers now get their own
-            # counter, a much longer leash and a capped linear back-off.
-            blocked += 1
-            throttled += 1
-            if blocked >= HIMALAYAS_BLOCK_TRIES:
-                stopped = f"blocked ({err.get('why')})"
-                print(f"    himalayas: giving up at offset {off} after "
-                      f"{blocked} blocked answers ({err.get('why')})",
-                      flush=True)
-                break
-            time.sleep(min(15 * blocked, 120))
-            continue                   # SAME offset, deliberately
-        blocked = 0
-        jobs = d.get("jobs") or []
-        if not jobs:
-            tries += 1
-            if tries >= 5:
-                stopped = f"{tries} empty answers"
-                print(f"    himalayas: giving up at offset {off} after "
-                      f"{tries} empty answers", flush=True)
-                break
-            time.sleep(15 * tries)     # 15/30/45/60s — a 429 needs real time
-            continue                   # SAME offset, deliberately
-        tries = 0
-        for j in jobs:
-            et = CLASSIFY(j.get("employmentType"), j.get("title"))
-            if not et:
+def drop_utm(url):
+    # himalayas started appending ?utm_source=api to every applicationLink
+    # around 2026-10-19.  apply_url is what the master's job_key is built
+    # from, so the tracking tag re-keyed all 114,045 postings at once: 74,324
+    # jobs already fetched on 10-15 came back as "newly discovered" and their
+    # triage cards were re-minted.  Strip utm_* only — any other parameter
+    # may identify the job and is kept.
+    if not url or "utm_" not in url:
+        return url
+    p = urlsplit(url)
+    q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True)
+         if not k.lower().startswith("utm_")]
+    return urlunsplit(p._replace(query=urlencode(q)))
+
+
+_HZ_CACHED = {"HIT", "STALE", "UPDATING", "REVALIDATED"}
+
+
+def himalayas_key():
+    """The free API key from $HIMALAYAS_API_KEY or the key file; '' = unkeyed.
+
+    Unkeyed callers share ONE public allowance with every other caller of the
+    API, which is why 429s arrive at random depths.  A key (free, from
+    https://himalayas.app/signup/developer, keys at /api-keys) gets the account its own 60/min and
+    10,000/UTC day -- more than the ~6,000 requests of a full walk."""
+    k = (os.environ.get("HIMALAYAS_API_KEY") or "").strip()
+    if k:
+        return k
+    try:
+        with open(HIMALAYAS_KEY_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _ts(v):
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def _hz_iso(t):
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(t)) if t else "?"
+
+
+class _HzWalk:
+    """One run's walker: paced fetching with back-off, plus the state paths."""
+
+    def __init__(self, s):
+        self.s = s
+        self.key = himalayas_key()
+        self.deadline = time.time() + HIMALAYAS_BUDGET_MIN * 60
+        self.state_path = os.path.join(HIMALAYAS_DIR, "state.json")
+        self.walk_path = os.path.join(HIMALAYAS_DIR, "walk.jsonl")
+        self.done_path = os.path.join(HIMALAYAS_DIR, "complete.jsonl")
+        self.requests = self.hits = self.throttled = 0
+        self.stopped = ""          # why the walk paused; "" = it did not
+        self.bad_cursor = False
+        self.total = None
+
+    def page(self, cursor):
+        """One feed page, retried through throttles.  None = the walk pauses
+        (self.stopped says why).  A throttle is never read as the end of the
+        feed: only an answer WITHOUT nextCursor ends a walk."""
+        params = {"limit": 20}
+        if cursor:
+            params["cursor"] = cursor
+        blocked_since = None
+        backoff = 0
+        while True:
+            now = time.time()
+            if now >= self.deadline:
+                self.stopped = f"budget of {HIMALAYAS_BUDGET_MIN:g} min spent"
+                return None
+            hdr = {"Authorization": f"Bearer {self.key}"} if self.key else {}
+            why, retry_after, status = "", None, None
+            t_start = time.time()
+            try:
+                r = self.s.get(HIMALAYAS_API, params=params, headers=hdr,
+                               timeout=30)
+                status = r.status_code
+                self.requests += 1
+                cached = ((r.headers.get("cf-cache-status") or "").upper()
+                          in _HZ_CACHED)
+                if status == 200:
+                    d = r.json()
+                    if isinstance(d, dict) and isinstance(d.get("jobs"), list):
+                        self.hits += cached
+                        if d.get("totalCount"):
+                            self.total = int(d["totalCount"])
+                        # Cache answers are free; only origin answers count
+                        # against the 60/min.
+                        # START-to-start pacing (2026-11-25): the interval is
+                        # measured from when this request was SENT, so the
+                        # ~0.45 s of server latency is part of it.  Sleeping
+                        # the full interval after the response made every
+                        # request ~1.5 s (about 135 of this fetcher's 143.5
+                        # min on 11-24) for a 60/min allowance.
+                        gap = (HIMALAYAS_HIT_SLEEP if cached
+                               else HIMALAYAS_SLEEP)
+                        time.sleep(max(0.0, gap - (time.time() - t_start)))
+                        return d
+                    why = "HTTP 200 without a jobs list"
+                else:
+                    why = f"HTTP {status}"
+                    retry_after = _ts(r.headers.get("Retry-After"))
+            except (requests.RequestException, ValueError) as e:
+                why = type(e).__name__
+            if status == 401 and self.key:
+                print("    ! himalayas: the API key was rejected (401) -- "
+                      "continuing UNKEYED; replace the key", flush=True)
+                self.key = ""
                 continue
-            locs = j.get("locationRestrictions") or []
-            slug = j.get("guid") or j.get("slug") or ""
-            out.write(cc.row(
-                source="himalayas", source_type="remote_board",
-                company=j.get("companyName"), title=j.get("title"),
-                employment_type=et, work_mode="Remote", remote=True,
-                location="; ".join(locs) if locs else "Remote",
-                salary_min=num(j.get("minSalary")),
-                salary_max=num(j.get("maxSalary")),
-                salary_currency=(j.get("currency") or "").upper(),
-                salary_period=(j.get("salaryPeriod") or "").title(),
-                posted=cc.ymd(ts=j.get("pubDate") or j.get("publishedAt")),
-                apply_url=j.get("applicationLink") or j.get("url")
-                or (f"https://himalayas.app/jobs/{slug}" if slug else ""),
-                job_id=slug, board="himalayas",
-                board_url="https://himalayas.app/jobs"))
-            n += 1
-        off += 20
-        if total and off >= total:
+            if status in (400, 404, 410) and cursor:
+                # The docs call the cursor opaque and changeable.  A cursor the
+                # API no longer takes means "start this walk over", not
+                # "throttled".
+                self.bad_cursor = True
+                self.stopped = f"cursor rejected ({why})"
+                return None
+            self.throttled += 1
+            if blocked_since is None:
+                blocked_since = now
+            if now - blocked_since >= HIMALAYAS_BLOCK_MAX_MIN * 60:
+                self.stopped = (f"blocked for {HIMALAYAS_BLOCK_MAX_MIN:g} min "
+                                f"({why})")
+                return None
+            # Measured 2026-11-12: the UNKEYED allowance is a daily pool shared
+            # by every caller, and its 429 says Retry-After = seconds to 00:00
+            # UTC.  By the time the chain runs (~16:00 UTC) the pool can be
+            # empty, and the old walk slept 2 h on it for 0 rows.  A wait that
+            # outlasts the block window cannot succeed inside it: pause now.
+            if retry_after and (
+                    now + retry_after > blocked_since
+                    + HIMALAYAS_BLOCK_MAX_MIN * 60
+                    or now + retry_after > self.deadline):
+                self.stopped = (f"{why}, allowance spent until "
+                                f"{_hz_iso(now + retry_after)} UTC "
+                                f"(Retry-After {retry_after}s)")
+                return None
+            wait = retry_after or min(30 * 2 ** backoff, 300)
+            backoff += 1
+            wait = max(0.0, min(wait, 900, self.deadline - time.time()))
+            print(f"    ! himalayas {'cursor page' if cursor else 'head page'}"
+                  f" -> {why}; retrying the SAME page in {wait:.0f}s",
+                  flush=True)
+            time.sleep(wait)
+
+
+def _hz_rec(j):
+    """A walk record: the row (employment type left for CLASSIFY at emission,
+    so a contract-only run can share the walk) plus pub/expiry for ordering."""
+    locs = j.get("locationRestrictions") or []
+    slug = j.get("guid") or j.get("slug") or ""
+    pub = j.get("pubDate") or j.get("publishedAt")
+    row = cc.row(
+        source="himalayas", source_type="remote_board",
+        company=j.get("companyName"), title=j.get("title"),
+        employment_type="", work_mode="Remote", remote=True,
+        location="; ".join(locs) if locs else "Remote",
+        salary_min=num(j.get("minSalary")),
+        salary_max=num(j.get("maxSalary")),
+        salary_currency=(j.get("currency") or "").upper(),
+        salary_period=(j.get("salaryPeriod") or "").title(),
+        posted=cc.ymd(ts=pub),
+        apply_url=drop_utm(j.get("applicationLink") or j.get("url")
+                           or (f"https://himalayas.app/jobs/{slug}"
+                               if slug else "")),
+        job_id=slug, board="himalayas",
+        board_url="https://himalayas.app/jobs")
+    return {"id": slug or row["apply_url"], "pub": _ts(pub),
+            "exp": _ts(j.get("expiryDate")),
+            "etype": j.get("employmentType"), "row": row}
+
+
+def _hz_append(f, recs):
+    for r in recs:
+        f.write(json.dumps(r) + "\n")
+    f.flush()
+
+
+def _hz_state_load(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _hz_state_save(path, st):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f)
+    os.replace(tmp, path)
+
+
+def _hz_iter(path):
+    """(line number, record) for every parseable line.  Line numbers count
+    unparseable lines too, so two passes over one file agree; a torn last line
+    from a hard kill is skipped, not fatal."""
+    try:
+        f = open(path, encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return
+    with f:
+        for i, line in enumerate(f):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("id"):
+                yield i, rec
+
+
+def _hz_catchup(w, st, walk):
+    """A RESUMED walk is missing everything published since it started, which
+    sits above its head.  Walk down from the top until the pages reach the old
+    head.  Returns None when it joined up, else the (lo, +inf) pub span it
+    did cover, which counts as covered for this run's emission only."""
+    cursor, hi, lo, pages, joined = None, None, None, 0, False
+    while pages < HIMALAYAS_MAX_PAGES:
+        d = w.page(cursor)
+        if d is None:
             break
-        time.sleep(0.4)
-    msg = (f"  himalayas: {n} (scanned to offset {off} of "
-           f"totalCount {total})")
-    if throttled:
-        msg += f"; {throttled} throttled answer(s)"
-    print(msg, flush=True)
-    # totalCount counts postings before CLASSIFY filters them, so `n` is
-    # legitimately smaller -- coverage is judged on OFFSET reached, not rows.
-    if total and off < total * HIMALAYAS_MIN_COVERAGE:
-        SHORTFALL.append(f"himalayas {off}/{total} "
-                         f"({100.0 * off / total:.0f}%)"
-                         + (f" [{stopped}]" if stopped else ""))
+        recs = [_hz_rec(j) for j in d["jobs"]]
+        _hz_append(walk, recs)
+        pages += 1
+        pubs = [r["pub"] for r in recs if r["pub"] is not None]
+        if pubs:
+            hi = max(pubs) if hi is None else max(hi, max(pubs))
+            lo = min(pubs) if lo is None else min(lo, min(pubs))
+        nxt = d.get("nextCursor")
+        if (lo is not None and lo <= st["head"]) or not nxt:
+            joined = True
+            break
+        if nxt == cursor:
+            # Not joined, so the deep walk must not run on and promote a
+            # "complete" walk with an unread gap above its old head.
+            w.stopped = "catch-up cursor did not advance"
+            break
+        cursor = nxt
+    if not joined and not w.stopped:
+        w.stopped = f"catch-up hit the {HIMALAYAS_MAX_PAGES}-page cap"
+    if joined and hi is not None:
+        st["head"] = max(st["head"], hi)
+        _hz_state_save(w.state_path, st)
+    print(f"    himalayas: head catch-up read {pages} page(s) and "
+          f"{'joined the walk' if joined else 'did NOT reach the walk'}",
+          flush=True)
+    return None if joined or lo is None else (lo, float("inf"))
+
+
+def _hz_deep(w, st, walk):
+    """Continue the walk from its saved cursor, checkpointing every page."""
+    cursor = st.get("cursor")
+    while st["pages"] < HIMALAYAS_MAX_PAGES:
+        d = w.page(cursor)
+        if d is None:
+            if w.bad_cursor:
+                st["restart"] = True
+                _hz_state_save(w.state_path, st)
+            return
+        recs = [_hz_rec(j) for j in d["jobs"]]
+        _hz_append(walk, recs)
+        pubs = [r["pub"] for r in recs if r["pub"] is not None]
+        if pubs:
+            if st.get("head") is None:
+                st["head"] = max(pubs)
+            st["frontier"] = (min(pubs) if st.get("frontier") is None
+                              else min(st["frontier"], min(pubs)))
+        st["pages"] += 1
+        st["total"] = w.total
+        nxt = d.get("nextCursor")
+        if not nxt:                    # documented end of the walk
+            st["done"] = True
+            st["cursor"] = None
+            st["finished"] = time.time()
+            _hz_state_save(w.state_path, st)
+            return
+        if nxt == cursor:
+            w.stopped = "cursor did not advance"
+            st["restart"] = True
+            _hz_state_save(w.state_path, st)
+            return
+        cursor = st["cursor"] = nxt
+        _hz_state_save(w.state_path, st)
+        if st["pages"] % 500 == 0:
+            print(f"    himalayas: {st['pages']} pages, frontier "
+                  f"{_hz_iso(st.get('frontier'))}, {w.requests} requests "
+                  f"({w.hits} cache hits), {w.throttled} throttled",
+                  flush=True)
+    w.stopped = f"page cap {HIMALAYAS_MAX_PAGES} reached"
+
+
+def _hz_walk(w):
+    st = _hz_state_load(w.state_path)
+    if st.get("done"):
+        # A hard kill landed between finishing a walk and promoting it.
+        if os.path.exists(w.walk_path):
+            os.replace(w.walk_path, w.done_path)
+        st = {}
+    age_h = (time.time() - (st.get("started") or 0)) / 3600 if st else 0.0
+    why_fresh = ("HIMALAYAS_FRESH=1" if os.environ.get("HIMALAYAS_FRESH") == "1"
+                 else "its cursor stopped working" if st.get("restart")
+                 else f"it is {age_h:.0f}h old"
+                 if age_h > HIMALAYAS_WALK_MAX_AGE_H else "")
+    if st and why_fresh:
+        print(f"    himalayas: dropping the unfinished walk ({why_fresh}); "
+              "starting again at the head", flush=True)
+        st = {}
+    if not st:
+        open(w.walk_path, "w").close()
+        st = {"started": time.time(), "cursor": None, "head": None,
+              "frontier": None, "pages": 0, "total": None}
+        _hz_state_save(w.state_path, st)
+    else:
+        print(f"    himalayas: RESUMING the walk started {age_h:.1f}h ago "
+              f"({st['pages']} pages in, frontier {_hz_iso(st['frontier'])})",
+              flush=True)
+    # head_open: the walk's covered ground runs up to the live head -- true
+    # for a walk that started this run, or one whose catch-up joined.  A
+    # snapshot job published ABOVE such a head would have been on the first
+    # page; it is not, so it has closed.  A catch-up that did not join leaves
+    # a real gap above the old head, so the span is closed there.
+    extra = None
+    head_open = st.get("head") is None
+    with open(w.walk_path, "a", encoding="utf-8") as walk:
+        if not head_open:
+            extra = _hz_catchup(w, st, walk)
+            head_open = extra is None and not w.stopped
+        if not w.stopped:
+            _hz_deep(w, st, walk)
+    return st, extra, head_open
+
+
+def _hz_write(out, rec):
+    row = rec.get("row")
+    if not row:
+        return False
+    et = CLASSIFY(rec.get("etype"), row.get("title"))
+    if not et:
+        return False
+    out.write(dict(row, employment_type=et))
+    return True
+
+
+def do_himalayas(s, out):
+    """Resumable cursor walk of the whole board, then ONE block of rows.
+
+    Emission = this walk's jobs + (when the walk paused) the last COMPLETE
+    walk's jobs that lie beyond the ground this walk has covered.  A job of
+    the old snapshot inside the covered pub range that this walk did not see
+    has closed, so it is not carried; anything past its expiryDate is never
+    written.  A paused walk therefore costs freshness, not rows -- before
+    2026-11-12 every pause deleted the unreached part of the board."""
+    os.makedirs(HIMALAYAS_DIR, exist_ok=True)
+    w = _HzWalk(s)
+    lock = open(os.path.join(HIMALAYAS_DIR, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        lock = None
+        w.stopped = "another himalayas walk holds the lock"
+        print(f"    himalayas: {w.stopped} -- writing from its files without "
+              "walking", flush=True)
+    try:
+        print(f"    himalayas: cursor walk, "
+              f"{'KEYED' if w.key else 'UNKEYED (shared public allowance)'}",
+              flush=True)
+        if lock:
+            st, extra, head_open = _hz_walk(w)
+        else:
+            st, extra, head_open = _hz_state_load(w.state_path), None, False
+        now = time.time()
+
+        def live(rec):
+            return rec.get("exp") is None or rec["exp"] >= now
+
+        last = {}
+        for i, rec in _hz_iter(w.walk_path):
+            last[rec["id"]] = i
+        n = expired = carried = 0
+        for i, rec in _hz_iter(w.walk_path):
+            if last.get(rec["id"]) != i:
+                continue
+            if not live(rec):
+                expired += 1
+            elif _hz_write(out, rec):
+                n += 1
+        walked = len(last)
+        done = bool(st.get("done"))
+        if not done:
+            spans = []
+            if st.get("frontier") is not None and st.get("head") is not None:
+                spans.append((st["frontier"], float("inf") if head_open
+                              else st["head"]))
+            if extra:
+                spans.append(extra)
+            seen = set(last)
+            for _, rec in _hz_iter(w.done_path):
+                if rec["id"] in seen or not live(rec):
+                    continue
+                p = rec.get("pub")
+                if p is not None and any(lo <= p <= hi for lo, hi in spans):
+                    continue           # inside covered ground: it has closed
+                seen.add(rec["id"])
+                carried += _hz_write(out, rec)
+        if done and lock:
+            os.replace(w.walk_path, w.done_path)
+            os.remove(w.state_path)
+    finally:
+        if lock:
+            lock.close()
+    total = w.total or st.get("total")
+    cov = f"{walked / total:.0%}" if total else "?"
+    print(f"    himalayas: {w.requests} requests ({w.hits} served from cache), "
+          f"{w.throttled} throttled answer(s)", flush=True)
+    if done:
+        print(f"  himalayas: {n} rows; walk COMPLETE -- {walked:,} distinct "
+              f"jobs of totalCount {total} ({cov}) over {st['pages']} pages"
+              + (f", {expired} expired dropped" if expired else ""),
+              flush=True)
+        if total and walked < total * HIMALAYAS_MIN_COVERAGE:
+            SHORTFALL.append(f"himalayas walk finished with only {walked}/"
+                             f"{total} distinct jobs ({cov})")
+    else:
+        print(f"  himalayas: {n + carried} rows = {n} from this walk "
+              f"({walked:,} of totalCount {total}, {cov}) + {carried} carried "
+              f"from the last complete walk; PAUSED: {w.stopped}", flush=True)
+        SHORTFALL.append(f"himalayas walk paused at {walked}/{total} ({cov}) "
+                         f"[{w.stopped}{'' if w.key else ', UNKEYED'}], "
+                         f"{carried} rows carried, resumes next run")
 
 
 # jobicy has NO offset/page parameter (?offset= and ?page= return a BLANK
@@ -544,7 +903,9 @@ SOURCES = {
     "remotive": do_remotive, "remoteok": do_remoteok,
     "himalayas": do_himalayas, "jobicy": do_jobicy,
     "workingnomads": do_workingnomads, "arbeitnow": do_arbeitnow,
-    "weworkremotely": do_wwr, "problogger": do_problogger,
+    # problogger dropped 2026-11-10: 0 rows on all 54 logged runs (the feed
+    # is gone).  do_problogger is kept; re-add it here to probe again.
+    "weworkremotely": do_wwr,
 }
 
 
@@ -559,38 +920,65 @@ def main():
         if name not in SOURCES:
             raise SystemExit(f"unknown source {name!r} (choose from "
                              f"{', '.join(SOURCES)})")
-    if only and os.path.exists(OUT):
-        kept = dropped = 0
-        tmp = OUT + ".tmp"
-        with open(OUT, encoding="utf-8", errors="replace") as f, \
-                open(tmp, "w", encoding="utf-8") as g:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    src = json.loads(line).get("source")
-                except ValueError:
-                    continue
-                if src in only:
-                    dropped += 1
-                    continue
-                g.write(line)
-                kept += 1
-        os.replace(tmp, OUT)
-        print(f"  BOARDS_ONLY={','.join(only)}: dropped {dropped} old row(s) "
-              f"from those sources, kept {kept} from the rest", flush=True)
-    out = cc.Writer(OUT)
+    #
+    # Stage, THEN swap (2026-11-12).  This used to strip OUT first and then
+    # append for the whole walk, so for the hours a himalayas re-walk takes
+    # the file held a stripped board -- a crash left it that way, and any
+    # os.replace() of the file meanwhile (norm_dedupe does one) would orphan
+    # the writer's inode and lose every row it fetched.  Now this run's rows
+    # go to a part file and the swap is one read-filter-replace at the end.
+    # A source that raised keeps its old rows instead of being stripped.
+    target = OUT + ".only.part" if only else OUT    # not *.jsonl: no glob
+    if only:
+        open(target, "w").close()
+    out = cc.Writer(target)
     s = cc.session()
+    failed = set()
     for name, fn in SOURCES.items():
         if only and name not in only:
             continue
         try:
             fn(s, out)
         except Exception as e:  # noqa: BLE001
+            failed.add(name)
             print(f"  {fn.__name__}: ERROR {type(e).__name__}: {e}",
                   flush=True)
     out.close()
     s.close()
+    if only:
+        swap = set(only) - failed
+        kept = dropped = added = 0
+        tmp = OUT + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as g:
+            if os.path.exists(OUT):
+                with open(OUT, encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if not line.strip():
+                            continue
+                        try:
+                            src = json.loads(line).get("source")
+                        except ValueError:
+                            continue
+                        if src in swap:
+                            dropped += 1
+                            continue
+                        g.write(line if line.endswith("\n") else line + "\n")
+                        kept += 1
+            with open(target, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        src = json.loads(line).get("source")
+                    except ValueError:
+                        continue
+                    if src in swap:
+                        g.write(line)
+                        added += 1
+        os.replace(tmp, OUT)
+        os.remove(target)
+        print(f"  BOARDS_ONLY={','.join(only)}: replaced {dropped} old row(s) "
+              f"with {added} new, kept {kept} from the rest"
+              + (f"; KEPT the old rows of {', '.join(sorted(failed))} "
+                 "(fetch raised)" if failed else ""), flush=True)
     # run_all reports the LAST non-=== line of this log as the step's summary,
     # so the health signal has to live there or nobody sees it.
     if SHORTFALL:

@@ -53,7 +53,11 @@ COLUMNS = ["title", "company", "location", "work_mode", "remote",
            "employment_type", "employment_type_raw", "seniority",
            "seniority_raw", "department", "city", "state", "country",
            "posted", "posted_precision", "apply_url", "job_url",
-           "board", "board_url", "personio_job_id"]
+           "board", "board_url", "personio_job_id",
+           # Blank for a row this run fetched (all_jobs_build stamps the
+           # file's date); set on a row personio_fetch_jobs CARRIED from the
+           # previous generation, so the master window sees its real age.
+           "seen_on"]
 IDX = {c: i for i, c in enumerate(COLUMNS)}
 N = len(COLUMNS)
 
@@ -179,6 +183,7 @@ def norm(rec, ledger):
     r[IDX["board"]] = I(slug)
     r[IDX["board_url"]] = I(rec.get("board_url") or "")
     r[IDX["personio_job_id"]] = jid
+    r[IDX["seen_on"]] = I(rec.get("seen_on") or "")
     return r
 
 

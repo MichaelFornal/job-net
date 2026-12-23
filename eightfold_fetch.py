@@ -92,6 +92,8 @@ from datetime import datetime, timezone
 import requests
 
 import contract_common as cc
+import state_refresh
+
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TENANTS = os.path.join(BASE, "tenants", "eightfold.csv")
@@ -543,7 +545,7 @@ def work(tenant):
         written, gen, count = fetch_tenant(tenant)
     except DeadTenant as e:
         with _lock:
-            _state[tenant] = f"dead:{e}"[:200]
+            _state[tenant] = state_refresh.dead_mark(str(e)[:190], state_refresh.now_iso())
             _counts["dead"] += 1
         print(f"  {tenant}: DEAD ({e})", flush=True)
         return
@@ -564,12 +566,19 @@ def work(tenant):
           flush=True)
 
 
+# Mined from the corpus by ats_mine_tenants, so deleting the CSV line would
+# not stick.  citigroup-qa-sandbox is Citi's QA copy of its career site
+# (2,724 rows on 2026-11-09, duplicating the real `citi` tenant).
+SKIP_TENANTS = {"citigroup-qa-sandbox"}
+
+
 def main():
     with open(TENANTS, newline="", encoding="utf-8") as f:
         tenants = [(r.get("tenant") or "").strip()
                    for r in csv.DictReader(f) if (r.get("tenant") or "").strip()]
     if ONLY:
         tenants = [t for t in tenants if t in ONLY]
+    tenants = [t for t in tenants if t not in SKIP_TENANTS]
     todo = [t for t in tenants if not settled(t)]
     # Longest board first: with one worker per tenant the run is as long as its
     # slowest tenant, and Starbucks alone is ~10x the next one.

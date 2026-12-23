@@ -194,6 +194,13 @@ OUT = os.path.join(cc.NORM_DIR, "manatal.jsonl")
 PART = OUT + ".part"
 STATE = os.path.join(BASE, "manatal_fetch_state.json")
 LEDGER = os.path.join(BASE, "manatal_posted_ledger.json")
+# {tenant: last_fetched_utc "YYYY-MM-DDTHH:MM:SSZ"} for every tenant that
+# answered live or dead.  DURABLE: not in run_all's rotation (which only drops
+# manatal_fetch_state.json's done-keys each run), so it is what orders the
+# queue oldest-first.  Before 2026-11-25 the queue was RANDOM and the budget
+# cut each run at ~1,300 of 3,866 tenants, leaving ~15% of boards unrefreshed
+# five runs in a row.
+TENANT_LEDGER = os.path.join(BASE, "manatal_tenant_ledger.json")
 
 SOURCE = "manatal"
 WWW = "https://www.careers-page.com"
@@ -202,7 +209,13 @@ API = WWW + "/api/v1.0/c/%s/jobs/"
 # without it the paginator silently drops a quarter of a large board.
 ORDERING = "-is_pinned_in_career_page,-last_published_at"
 
-RPS = float(os.environ.get("MANATAL_RPS") or 16.0)
+# 16 -> 3 on 2026-11-10.  Since 2026-10-15 www.careers-page.com answers a
+# burst with a plain nginx 403 (not Cloudflare, not 429) for ~30-60s.  Measured
+# that day: 150 API calls at 16 rps in 9s were all 200, the next call was 403,
+# and the block lifted 30-60s later.  At 16 rps with 16 workers the fetcher
+# re-tripped it all night: 540 of 591 tenants errored on 11-09 and 3,767 of
+# 4,333 in the state file sit at "err".  See get() for the 403 handling.
+RPS = float(os.environ.get("MANATAL_RPS") or 3.0)
 PORTAL_RPS = float(os.environ.get("MANATAL_PORTAL_RPS") or 1.0)
 WORKERS = int(os.environ.get("MANATAL_WORKERS") or 16)
 BUDGET_MIN = int(os.environ.get("MANATAL_BUDGET_MIN") or 0)
@@ -217,6 +230,7 @@ REFRESH = os.environ.get("MANATAL_REFRESH") == "1"
 
 TIMEOUT = 40
 TRIES = 4
+BLOCK_RETRIES = 6       # 403 blocks waited out per request, not charged to TRIES
 PAGE_CAP = 800          # 800 pages * 20 = 16k jobs; mercor, the largest board
                         # measured, is 6,408.
 
@@ -254,6 +268,7 @@ _n429 = {"www": 0, "portal": 0}
 
 _state = cc.load_state(STATE)
 _ledger = cc.load_state(LEDGER)
+_tenant_ledger = cc.load_state(TENANT_LEDGER)
 _stats = {"live": 0, "dead": 0, "blocked": 0, "err": 0, "empty": 0,
           "rows": 0, "detail": 0, "detail_cached": 0, "nodate": 0,
           "short": 0}
@@ -308,6 +323,32 @@ def slow_down(bucket):
         _ok_streak[bucket] = 0
 
 
+_n403 = {"www": 0, "portal": 0}
+BLOCK_PAUSE = float(os.environ.get("MANATAL_BLOCK_PAUSE") or 60)
+
+
+def blocked(bucket):
+    """A bare 403 from the API host: an IP rate-limit block, not a verdict.
+
+    Pause the WHOLE bucket (every worker) for BLOCK_PAUSE seconds -- longer
+    than the ~30-60s the block was measured to last -- and halve the rate.
+    slow_down's 20s pause is shorter than the block, so on its own the next
+    request re-trips it.
+    """
+    with _rate_lock:
+        now = time.time()
+        if now < _pause_until[bucket]:
+            # Already paused for this block: several in-flight workers see the
+            # same episode, and charging each one would pin the rate at the
+            # cap and stall the bucket for minutes.  One episode, one penalty.
+            return
+        _pause_until[bucket] = now + BLOCK_PAUSE
+        _interval[bucket] = max(_floor[bucket],
+                                min(_interval[bucket] * 2.0, 4.0))
+        _n403[bucket] += 1
+        _ok_streak[bucket] = 0
+
+
 def speed_up(bucket):
     """Walk the interval back toward the configured rate after a clean run.
 
@@ -345,7 +386,10 @@ def get(s, url, want="html"):
     b = bucket_of(url)
     hdrs = HDRS_JSON if want == "json" else HDRS_HTML
     last = None
-    for attempt in range(TRIES):
+    blocks = 0
+    attempt = -1
+    while attempt + 1 < TRIES:
+        attempt += 1
         throttle(b)
         try:
             r = s.get(url, timeout=TIMEOUT, headers=hdrs, allow_redirects=True)
@@ -367,14 +411,28 @@ def get(s, url, want="html"):
             if code in (429, 418, 503):
                 slow_down(b)
                 last = "HTTP %d" % code
+            elif code == 403 and b == "www" and blocks < BLOCK_RETRIES:
+                # The rate-limit block (see RPS).  throttle() honours the
+                # bucket pause, so the retry waits it out instead of
+                # re-tripping it; the attempt is not charged.  Once this
+                # request has waited out BLOCK_RETRIES blocks, a 403 is just
+                # an error for it -- it no longer pauses everyone else.
+                blocked(b)
+                last = "HTTP 403 (rate-limit block)"
+                blocks += 1
+                attempt -= 1            # waited out, not charged to TRIES
+                continue
             else:
                 last = "HTTP %d" % code
         except requests.RequestException as e:
             last = type(e).__name__
         time.sleep(2 * (attempt + 1))
+    # Cause FIRST.  The old message led with the ~123-char URL and the state
+    # file truncates `why` at 120, so every one of 3,767 errors read "...
+    # failed afte" and the HTTP status that explained them never survived.
     if last and "cloudflare" in last:
-        raise Blocked("%s: %s" % (url, last))
-    raise Transient("%s failed after %d tries: %s" % (url, TRIES, last))
+        raise Blocked("%s: %s" % (last, url))
+    raise Transient("failed after %d tries (last: %s): %s" % (TRIES, last, url))
 
 
 # ---- html helpers ---------------------------------------------------------
@@ -821,6 +879,51 @@ def fetch_tenant(s, slug, hint):
     raise Dead("no-portal-at-either-host(%s)" % "|".join(misses))
 
 
+def _stamp():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _at(v):
+    """The attempt stamp of a ledger value: a "…Z" string (last success) or
+    {"at": "…Z", "fails": n} (n consecutive failed attempts)."""
+    return str((v.get("at") if isinstance(v, dict) else v) or "")
+
+
+def _fails(v):
+    return int(v.get("fails") or 0) if isinstance(v, dict) else 0
+
+
+def _fail(slug):
+    """Stamp a failed (err/blocked) attempt; call under _lock."""
+    _tenant_ledger[slug] = {"at": _stamp(),
+                            "fails": _fails(_tenant_ledger.get(slug)) + 1}
+
+
+def order_queue(todo, tenant_ledger, today=None):
+    """Oldest-first: never-fetched tenants lead (in random order, so no
+    alphabetical bias), then by last attempt ascending.  A tenant whose last
+    attempts failed is skipped for min(2**fails, 7) nights, so one that fails
+    every night cannot lead the queue every night; a success resets it."""
+    today = str(today or time.strftime("%Y-%m-%d", time.gmtime()))[:10]
+    day = time.mktime(time.strptime(today, "%Y-%m-%d")) / 86400.0
+    keep = []
+    for th in todo:
+        v = tenant_ledger.get(th[0])
+        n = _fails(v)
+        if n and _at(v):
+            try:
+                age = day - time.mktime(
+                    time.strptime(_at(v)[:10], "%Y-%m-%d")) / 86400.0
+            except ValueError:
+                age = 99
+            if age < min(2 ** n, 7):
+                continue
+        keep.append(th)
+    random.shuffle(keep)
+    keep.sort(key=lambda th: _at(tenant_ledger.get(th[0])))
+    return keep
+
+
 def work(w, slug, hint):
     s = requests.Session()
     try:
@@ -833,24 +936,28 @@ def work(w, slug, hint):
                     _dead_why.get(e.reason.split("(")[0], 0) + 1
                 _state[slug] = {"status": "dead", "why": e.reason[:120],
                                 "at": TODAY}
+                _tenant_ledger[slug] = _stamp()
             return
         except Blocked as e:
             with _lock:
                 _stats["blocked"] += 1
                 _state[slug] = {"status": "blocked", "why": str(e)[:120],
                                 "at": TODAY}
+                _fail(slug)
             return
         except Transient as e:
             with _lock:
                 _stats["err"] += 1
                 _state[slug] = {"status": "err", "why": str(e)[:120],
                                 "at": TODAY}
+                _fail(slug)
             return
         except Exception as e:                            # noqa: BLE001
             with _lock:
                 _stats["err"] += 1
                 _state[slug] = {"status": "err", "why": type(e).__name__,
                                 "at": TODAY}
+                _fail(slug)
             return
         # The whole board came back clean -> write, then mark live.  In this
         # order a crash between the two costs a duplicate board next run (which
@@ -865,6 +972,7 @@ def work(w, slug, hint):
             _state[slug] = {"status": "live", "shape": shape,
                             "company": company, "jobs": len(rows),
                             "at": TODAY}
+            _tenant_ledger[slug] = _stamp()
     finally:
         s.close()
 
@@ -895,7 +1003,7 @@ def main():
             if REFRESH or (_state.get(t) or {}).get("status")
             not in ("live", "dead")]
     already = len(tenants) - len(todo)
-    random.shuffle(todo)
+    todo = order_queue(todo, _tenant_ledger)
     if LIMIT:
         todo = todo[:LIMIT]
     print("manatal: %d tenants, %d to fetch (%d already recorded)  "
@@ -955,6 +1063,7 @@ def main():
             if got:
                 cc.save_state(STATE, _state)
                 cc.save_state(LEDGER, _ledger)
+                cc.save_state(TENANT_LEDGER, _tenant_ledger)
                 print("  [WATCHDOG: state + ledger flushed]", flush=True)
             else:
                 print("  [WATCHDOG: main thread mid-save, leaving it to "
@@ -998,6 +1107,7 @@ def main():
                 with _lock:
                     cc.save_state(STATE, _state)
                     cc.save_state(LEDGER, _ledger)
+                    cc.save_state(TENANT_LEDGER, _tenant_ledger)
                 print("  %d/%d  %s" % (done, len(todo), _stats),
                       flush=True)
             if deadline and time.time() > deadline:
@@ -1018,6 +1128,7 @@ def main():
         with _lock:
             cc.save_state(STATE, _state)
             cc.save_state(LEDGER, _ledger)
+            cc.save_state(TENANT_LEDGER, _tenant_ledger)
         w.close()
         kept, added = cc.merge_board_scoped(OUT, PART)
         if added or kept:
@@ -1025,6 +1136,7 @@ def main():
                   % (added, kept), flush=True)
     print("DONE manatal: %s" % _stats, flush=True)
     print("  dead reasons: %s" % (_dead_why or "-"), flush=True)
+    print("  403 rate-limit blocks: %s" % dict(_n403), flush=True)
     print("  429 backoffs: %s  final intervals: %s"
           % (_n429, {k: round(v, 3) for k, v in _interval.items()}),
           flush=True)

@@ -18,7 +18,8 @@
 #
 # Detach with nohup; plain background jobs get killed mid-run here.
 # Progress: refresh.status + logs/refresh_2026-07-30/<stage>.out
-cd /Users/michaelfornal/Documents/jb || exit 1
+. "$(dirname "$0")/detach_self.sh"   # nohup'd? outlive the launching session (see file)
+cd "$(dirname "$0")" || exit 1
 
 LOGD=logs/refresh_2026-07-30
 mkdir -p "$LOGD"

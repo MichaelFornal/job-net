@@ -14,7 +14,9 @@ API_KEY = "jobboerse-jobsuche"
 # which the local denylist denies -- that denial is right for prose and wrong
 # for the URL this repo lives at.  Exempt the specific forms, not the name.
 github\.com/MichaelFornal
-MichaelFornal
+# Not after /Users/: this entry used to blank the handle out of a home-directory
+# path before the denylist saw it, so 18 of them shipped.
+(?<!/Users/)MichaelFornal
 253626225\+MichaelFornal@users\.noreply\.github\.com
 
 # The identity this repo lived under until 2026-08-31 (FornalPortfolio, retired).

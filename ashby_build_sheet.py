@@ -31,6 +31,8 @@ import os
 import re
 from datetime import datetime, timezone
 
+import contract_common as cc
+
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment
 from openpyxl.cell import WriteOnlyCell
@@ -114,15 +116,12 @@ def norm(rec):
     j = rec["job"]
     slug = rec["slug"]
     loc = I((j.get("location") or "").strip())
-    wt = (j.get("workplaceType") or "").strip()
-    if j.get("isRemote") or wt.lower() == "remote" or REMOTE_RE.search(loc):
-        wm = "Remote"
-    elif wt.lower() == "hybrid" or HYBRID_RE.search(loc):
-        wm = "Hybrid"
-    elif wt:
-        wm = "On-site"
-    else:
-        wm = ""
+    wm, _rem = cc.ashby_work_mode(j)
+    if wm == "":
+        if REMOTE_RE.search(loc):
+            wm = "Remote"
+        elif HYBRID_RE.search(loc):
+            wm = "Hybrid"
     postal = ((j.get("address") or {}).get("postalAddress") or {})
     sec = "; ".join(
         (s.get("location") or "").strip()

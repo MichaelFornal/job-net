@@ -33,6 +33,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
+import probe_common as pc          # the re-probe TTL; see its docstring
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 CAND_CSV = os.path.join(BASE, "lever_candidates.csv")
 RESULTS_CSV = os.path.join(BASE, "lever_probe_results.csv")
@@ -50,7 +52,7 @@ SITE = {"us": "https://jobs.lever.co/",
         "eu": "https://jobs.eu.lever.co/"}
 
 RES_COLS = ["slug", "region", "status", "company", "board_url", "api_url",
-            "eu_hint", "sources", "detail"]
+            "eu_hint", "sources", "detail", pc.COL]
 
 _lock = threading.Lock()
 _rate_lock = threading.Lock()
@@ -172,17 +174,30 @@ def main():
     with open(CAND_CSV, encoding="utf-8") as f:
         cands = list(csv.DictReader(f))
 
+    ttl = pc.ttl_days()
     done = set()
     keep_rows = []
+    prev = []
     if os.path.exists(RESULTS_CSV):
         with open(RESULTS_CSV, encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                if row["status"] in ("live", "dead"):
+                prev.append(row)
+                st = row.get("status")
+                if st not in ("live", "dead"):
+                    continue           # error row -> re-probe, as it always did
+                # `dead` is the verdict that goes stale: a company that adopted
+                # Lever after the last probe is invisible until we re-ask.  A
+                # row past its TTL is deliberately NOT kept -- it is about to be
+                # re-probed and re-appended, and keeping it would duplicate it.
+                if st == "live" or not pc.expired(row, ttl):
                     done.add(row["slug"])
                     keep_rows.append([row.get(c, "") for c in RES_COLS])
     todo = [c for c in cands if c["slug"] not in done]
+    nlive, nfresh, nexp, nother = pc.census(prev, ttl)
     print(f"{len(cands)} candidates, {len(done)} already classified, "
           f"{len(todo)} to probe", flush=True)
+    print(f"  re-probe TTL {ttl:g}d: {nlive} live kept, {nfresh} dead still "
+          f"fresh, {nexp} dead expired, {nother} unclassified", flush=True)
 
     # rewrite results file with only the kept (non-error) rows
     with open(RESULTS_CSV, "w", newline="", encoding="utf-8") as f:
@@ -203,9 +218,10 @@ def main():
             except Exception as e:  # unexpected — record as error row
                 rows = [[slug, "", "error", "", "", "", "", "",
                          f"unexpected {type(e).__name__}: {e}"]]
+            now = pc.stamp()
             with _lock:
                 for r in rows:
-                    w.writerow(r)
+                    w.writerow(list(r) + [now])
                     _counts[r[2]] = _counts.get(r[2], 0) + 1
                 out.flush()
                 ndone += 1
@@ -235,7 +251,7 @@ def main():
                         r["api_url"], r["sources"]])
     print(f"\nDone: {len(live)} live boards -> {BOARDS_CSV} "
           f"({_counts['error']} errors — re-run to retry)", flush=True)
-    # Matches greenhouse_probe_boards.py.  Without this the script always
+    # Matches greenhouse_probe_boards.py:191.  Without this the script always
     # exited 0, so run_all.py's 40-attempt supervisor never retried a board
     # that errored — the "re-run to retry" in the line above was a lie.
     raise SystemExit(1 if _counts["error"] else 0)

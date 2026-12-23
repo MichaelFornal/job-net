@@ -237,16 +237,42 @@ def main():
         print("probe: %d/%d answer the v1 API, %d jobs on them"
               % (live, len(slugs), sum(counts.values())), flush=True)
 
-    with open(a.out, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=["tenant", "n_rows", "example_url",
-                                          "shape", "found_by"])
+    # MERGE, never overwrite.  Until 2026-11-10 this opened a.out with "w" and
+    # wrote only what THIS crawl found -- and the crawl stops at the first
+    # Wayback 5xx (cdx_pages).  On 2026-10-15 one bad night cut the file from
+    # 3,816 candidates to 10, manatal_fetch.load_tenants() stopped queueing the
+    # other ~3,800 boards, and nothing noticed for four weeks.  A candidate
+    # list only ever grows here; manatal_fetch owns dead/alive.
+    fields = ["tenant", "n_rows", "example_url", "shape", "found_by"]
+    rows = {}
+    if os.path.exists(a.out):
+        with open(a.out, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                t = (r.get("tenant") or "").strip().lower()
+                if t:
+                    rows[t] = {k: r.get(k, "") for k in fields}
+    kept = len(rows)
+    added = 0
+    for slug in sorted(new):
+        v = new[slug]
+        if slug not in rows:
+            added += 1
+        prev = rows.get(slug, {})
+        rows[slug] = {"tenant": slug,
+                      "n_rows": counts.get(slug, prev.get("n_rows", "")),
+                      "example_url": v["example_url"] or prev.get(
+                          "example_url", ""),
+                      "shape": v["shape"] or prev.get("shape", ""),
+                      "found_by": prev.get("found_by") or "wayback-cdx"}
+    tmp = a.out + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
-        for slug in sorted(new):
-            v = new[slug]
-            w.writerow({"tenant": slug, "n_rows": counts.get(slug, ""),
-                        "example_url": v["example_url"],
-                        "shape": v["shape"], "found_by": "wayback-cdx"})
-    print("wrote %s (%d candidates)" % (a.out, len(new)), flush=True)
+        for slug in sorted(rows):
+            w.writerow(rows[slug])
+    os.replace(tmp, a.out)
+    print("wrote %s (%d candidates: %d kept, %d new this crawl)"
+          % (a.out, len(rows), kept, added), flush=True)
     return 0
 
 

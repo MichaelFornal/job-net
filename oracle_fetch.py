@@ -90,6 +90,8 @@ import time
 import requests
 
 import contract_common as cc
+import state_refresh
+
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TENANTS = os.path.join(BASE, "tenants", "oracle.csv")
@@ -125,6 +127,22 @@ REQS_URL = (
     "&expand=requisitionList.secondaryLocations"
     "&finder=findReqs;siteNumber={site},limit={limit},offset={offset},"
     "sortBy=POSTING_DATES_DESC")
+
+# FACET SPLIT for sites over the 10,000 window, 2026-11-10.  Three tenants were
+# truncated every run (Marriott 13,073 postings on site CX, Kroger CX_2001,
+# Dollar General CX_1/CX_1001) and the count grew 1 -> 2 -> 3.  The finder
+# returns a categoriesFacet (Marriott: 26 categories, largest 5,064) and takes
+# selectedCategoriesFacet=<id>, so a truncated site is re-paged one category at
+# a time; requisition ids dedupe the overlap.  Verified on ejwl/CX that day.
+REQS_FACETS_URL = (
+    API + "/recruitingCEJobRequisitions?onlyData=true"
+    "&finder=findReqs;siteNumber={site},facetsList=CATEGORIES,limit=1,"
+    "offset=0,sortBy=POSTING_DATES_DESC")
+REQS_CAT_URL = (
+    API + "/recruitingCEJobRequisitions?onlyData=true"
+    "&expand=requisitionList.secondaryLocations"
+    "&finder=findReqs;siteNumber={site},selectedCategoriesFacet={cat},"
+    "limit={limit},offset={offset},sortBy=POSTING_DATES_DESC")
 
 # The Akamai "no origin behind this hostname" page.  See DEAD TENANTS above.
 _EDGE_DEAD = re.compile(
@@ -328,34 +346,65 @@ def fetch_site(s, tenant, host, site):
     """Page one career site to exhaustion.  Returns (rows, n_postings)."""
     seg = site.get("SiteNumber") or site.get("SiteURLName")
     rows, seen = [], set()
-    truncated = False
-    for page in range(MAX_PAGES):
-        d = gj(s, host, REQS_URL.format(site=seg, limit=PAGE,
-                                        offset=page * PAGE))
-        items = d.get("items") if isinstance(d, dict) else None
-        if not items:
-            break
-        head = items[0]
-        if "requisitionList" not in head:
-            # See trap (a): the key is ABSENT, not empty.  Treating this as an
-            # empty board is what silently zeroed a 132-tenant census.
-            raise Transient("requisitionList key absent — expand= dropped?")
-        reqs = head.get("requisitionList") or []
-        if not reqs:
-            break
-        fresh = [r for r in reqs
-                 if isinstance(r, dict) and str(r.get("Id")) not in seen]
-        seen.update(str(r.get("Id")) for r in fresh)
-        rows.extend(to_rows(tenant, host, site, fresh))
-        if len(reqs) < PAGE:
-            break
-        if not fresh:
-            # A pod that keeps handing back the same page (seen on sorted
+
+    def walk(url_for):
+        """Page one finder to the window.  True when it hit the window."""
+        prev_ids = None
+        for page in range(MAX_PAGES):
+            d = gj(s, host, url_for(page * PAGE))
+            items = d.get("items") if isinstance(d, dict) else None
+            if not items:
+                return False
+            head = items[0]
+            if "requisitionList" not in head:
+                # See trap (a): the key is ABSENT, not empty.  Treating this as
+                # an empty board is what silently zeroed a 132-tenant census.
+                raise Transient("requisitionList key absent — expand= dropped?")
+            reqs = head.get("requisitionList") or []
+            if not reqs:
+                return False
+            fresh = [r for r in reqs
+                     if isinstance(r, dict) and str(r.get("Id")) not in seen]
+            seen.update(str(r.get("Id")) for r in fresh)
+            rows.extend(to_rows(tenant, host, site, fresh))
+            if len(reqs) < PAGE:
+                return False
+            # A pod that keeps handing back the SAME page (seen on sorted
             # finders when the sort key is not unique) would otherwise spin
-            # until MAX_PAGES.
-            break
-    else:
-        truncated = True
+            # until MAX_PAGES.  Compared page to page, not against `seen`: a
+            # category walk legitimately re-reads postings the site-wide walk
+            # already took, and stopping on "nothing new" there quit Marriott
+            # at 10,800 of 13,073.
+            ids = {str(r.get("Id")) for r in reqs if isinstance(r, dict)}
+            if ids == prev_ids:
+                return False
+            prev_ids = ids
+        return True
+
+    truncated = walk(lambda off: REQS_URL.format(site=seg, limit=PAGE,
+                                                 offset=off))
+    if truncated:
+        # The split is a bonus on top of the 10,000 already collected, so ANY
+        # failure in it -- a pod that rejects the facet params (only ejwl/CX
+        # was verified), a 403 on one category, a timeout -- falls back to the
+        # truncated site walk.  Letting it escape would drop the tenant's rows
+        # for the run, or worse, record a live tenant dead.
+        try:
+            d = gj(s, host, REQS_FACETS_URL.format(site=seg))
+            head = (d.get("items") or [{}])[0] if isinstance(d, dict) else {}
+            cats = [c for c in (head.get("categoriesFacet") or [])
+                    if isinstance(c, dict) and c.get("Id")
+                    and (c.get("TotalCount") or 0) > 0]
+            if cats:
+                still = False
+                for c in cats:
+                    still |= walk(lambda off, cid=c["Id"]: REQS_CAT_URL.format(
+                        site=seg, cat=cid, limit=PAGE, offset=off))
+                truncated = still
+        except (Transient, DeadTenant) as e:
+            print("    %s/%s: category split failed (%s) -- keeping the "
+                  "truncated walk" % (tenant, seg, str(e)[:80]), flush=True)
+            truncated = True
     return rows, len(seen), truncated
 
 
@@ -400,10 +449,29 @@ def fetch_tenant(rec):
         s.close()
 
 
-def _settled(tenant):
+# Known-dead tenants with a SHELF LIFE ({tenant: "YYYY-MM-DD" expiry}).  The
+# state file's "dead" mark never expires, and this tenant is not a clean dead
+# (the 504 signature never matches) -- it fails TRANSIENTLY every night, 6 of 6
+# nights to 2026-11-24, and is re-tried each run.  Skipped until the date, then
+# re-probed like any other tenant (and a WARN line says the entry is stale and
+# should be removed or renewed).  Added 2026-11-25; expiry = +30 days.
+DEAD_TENANTS = {"fa-euxw-saasfaprod1": "2026-12-25"}
+
+
+def _known_dead(tenant, today=None):
+    exp = DEAD_TENANTS.get(tenant)
+    if not exp:
+        return False
+    today = today or time.strftime("%Y-%m-%d", time.gmtime())
+    return str(today)[:10] < exp
+
+
+def _settled(tenant, today=None):
     """True once this tenant needs no further work.  Matched by PREFIX because
     a truncated board records `done truncated@10k:CX_1` — still done, but the
     loss is written down where a human will see it."""
+    if _known_dead(tenant, today):
+        return True
     v = str(_state.get(tenant) or "")
     return v.startswith("done") or v.startswith("dead")
 
@@ -416,7 +484,7 @@ def work(rec):
         rows, nsites, cut = fetch_tenant(rec)
     except DeadTenant as e:
         with _lock:
-            _state[tenant] = f"dead:{e}"
+            _state[tenant] = state_refresh.dead_mark(str(e), state_refresh.now_iso())
             _counts["dead"] += 1
         return
     except Exception as e:               # noqa: BLE001 - keep the pool alive
@@ -455,6 +523,10 @@ def main():
     recs = load_tenants()
     if LIMIT:
         recs = recs[:LIMIT]
+    for t, exp in sorted(DEAD_TENANTS.items()):
+        if not _known_dead(t):
+            print(f"WARN oracle DEAD_TENANTS entry expired: {t} ({exp})",
+                  flush=True)
     todo = [r for r in recs if not _settled(r["tenant"])]
     print(f"oracle: {len(recs)} tenants, {len(recs) - len(todo)} already "
           f"done/dead, {len(todo)} to fetch", flush=True)

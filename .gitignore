@@ -132,6 +132,13 @@ fellow_norm/
 # darkhorse: agent/pipe run outputs hold dossiers on private individuals. Local only.
 darkhorse/runs/
 
+# settle sidecars, the enrich sidecar, and cached Common Crawl indexes
+*_settled.json
+all_jobs_enriched.tsv*
+all_jobs_co_all.json*
+all_jobs_enriched.meta.json*
+cc_index_cache/
+
 # --- publish-side rules -------------------------------------------------------
 # These are job-net's own and are not in the source tree's .gitignore, so a
 # refresh that copies that file over this one drops them.  scan_secrets.sh fails

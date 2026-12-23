@@ -42,6 +42,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
+import jd_capture
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 CAND_CSV = os.path.join(BASE, "ashby_candidates.csv")
 OUT_JSONL = os.path.join(BASE, "ashby_all_jobs.jsonl")
@@ -144,6 +146,9 @@ def do_slug(slug):
         return 0
     rows = []
     for j in jobs:
+        jd_capture.capture(
+            "ashby", slug, j.get("id"), j.get("jobUrl") or j.get("applyUrl"),
+            (j.get("descriptionPlain") or j.get("descriptionHtml"),))
         for k in STRIP:
             j.pop(k, None)
         rows.append(json.dumps(
@@ -208,7 +213,14 @@ def main():
         for s, e in failures[:10]:
             print(f"  FAIL {s}: {e}", flush=True)
         raise SystemExit(f"{len(failures)} boards failed — re-run to retry")
-    print(f"Done. jobs in {OUT_JSONL}; 0 boards failed", flush=True)
+    # run_all echoes the last log line as this step's operator-visible
+    # result, so the count belongs here the way lever/greenhouse print it.
+    # Flush the JD buffer before exiting: capture() batches at 200 rows,
+    # so without this the tail of every run is silently dropped.  No-op
+    # unless JB_CAPTURE_JD is set.
+    jd_capture.flush()
+    print(f"Done. {total} job rows in {OUT_JSONL}; 0 boards failed",
+          flush=True)
 
 
 if __name__ == "__main__":

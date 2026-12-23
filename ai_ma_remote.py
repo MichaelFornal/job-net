@@ -32,7 +32,7 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 
 import all_jobs_build as ab
-from ai_jobs_filter import CORE, ADJ, SKILL, ENG_TITLE, combo_hit
+from ai_jobs_filter import CORE, ADJ, SKILL, ENG_TITLE, combo_hit, biz_hit
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(BASE, "all_jobs_master.csv")
@@ -123,6 +123,9 @@ def tier_of(row):
     m = combo_hit(title)
     if m:
         return "Core AI Building", m
+    m = biz_hit(title)
+    if m:
+        return "AI-ML Adjacent", m
     sk = row.get("skills", "")
     if sk and ENG_TITLE.search(title):
         m = SKILL.search(sk)

@@ -180,8 +180,9 @@ def main():
     print("joining posted-date ledgers to contract_norm/*.jsonl ...")
     fabricated, stats = build()
     payload = {"fabricated_apply_urls": sorted(fabricated), "stats": stats}
-    with open(out, "w") as f:
+    with open(out + ".tmp", "w") as f:
         json.dump(payload, f)
+    os.replace(out + ".tmp", out)       # atomic: readers never see a half file
     print(f"\n  -> {os.path.basename(out)}  "
           f"{len(fabricated):,} apply_urls with a fabricated date "
           f"({os.path.getsize(out) / 1e6:.0f} MB)")

@@ -220,6 +220,32 @@ class Transient(Exception):
     """A failure that must NOT be recorded as 'this slice has no jobs'."""
 
 
+class Walled(Transient):
+    """Cloudflare's 'Just a moment...' JS challenge.  Not retryable from a
+    script, and not something to work around: a browser check is the site
+    saying no to automated clients."""
+
+
+_CF_WALL = re.compile(r"Just a moment\.\.\.|cf-browser-verification|__cf_chl",
+                      re.I)
+
+
+def walled():
+    """One cheap probe: is the search API behind the browser challenge?
+
+    Added 2026-11-10.  On 11-09 every request answered 403 with the
+    challenge page; get() retried each one 4x with sleeps (~15s a query) and
+    the run spent its whole 5,400s budget on 352 queries, wrote 0 rows and
+    exited 0.  Now a walled run ends in seconds with exit 1.
+    """
+    try:
+        r = sess().get(SEARCH, params={"limit": 1, "start_index": 0},
+                       timeout=30)
+    except requests.RequestException:
+        return False        # a network blip is not a wall; let get() retry
+    return r.status_code in (403, 503) and bool(_CF_WALL.search(r.text[:4000]))
+
+
 def get(url, params=None, tries=4, redirect=False, timeout=40):
     last = "?"
     for i in range(tries):
@@ -245,6 +271,15 @@ def get(url, params=None, tries=4, redirect=False, timeout=40):
                     raise Transient("non-JSON body for %s" % url)
             else:
                 last = "HTTP %d" % r.status_code
+                if r.status_code in (403, 503) and \
+                        _CF_WALL.search((r.text or "")[:4000]):
+                    raise Walled("cloudflare challenge (HTTP %d) for %s"
+                                 % (r.status_code, url))
+                if 400 <= r.status_code < 500 and r.status_code != 429:
+                    # A 4xx is an answer, not congestion: retrying it four
+                    # times with sleeps is what turned 352 refusals into
+                    # 90 minutes.
+                    raise Transient(last)
             if r.status_code in (429, 503):
                 with _rate_lock:
                     _pause_until[0] = time.time() + 20 * (i + 1)
@@ -542,6 +577,13 @@ def sweep(base, axes, companies_map, pending, writer, seen, depth=0):
 def main():
     print("themuse_fetch: budget %.0fs, %.1f rps, %d workers, phases=%s"
           % (BUDGET, RPS, WORKERS, ",".join(PHASES)), flush=True)
+    if walled():
+        print("  ABORT: www.themuse.com answers the API with a Cloudflare "
+              "browser challenge (403 'Just a moment...').  0 rows; the "
+              "existing themuse.jsonl is left as it is.", flush=True)
+        print("themuse_fetch done: 0 rows written this run (walled)",
+              flush=True)
+        return 1
     seen = emitted_ids()
     print("  %d job ids already in %s" % (len(seen), OUT), flush=True)
     try:
@@ -608,7 +650,10 @@ def main():
           "~%d rows lost to the 100-row cell cap)"
           % (STATS["rows"], STATS["queries"], STATS["hits"], STATS["ats"],
              STATS["dead"], STATS["failed"], STATS["capped"]), flush=True)
-    return 0
+    # Exit 1 when the run produced nothing BECAUSE things failed, so run_all
+    # records it as a failure (or tolerated + ZERO) instead of ok.  A run
+    # whose cells were all still fresh (0 queries, 0 failed) stays 0.
+    return 1 if STATS["rows"] == 0 and STATS["failed"] > 0 else 0
 
 
 if __name__ == "__main__":

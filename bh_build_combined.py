@@ -41,6 +41,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.utils import get_column_letter
 
 import contract_common as cc
+import republisher
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SNAP = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -72,8 +73,13 @@ INCLUDE = [
     "themuse.jsonl", "jobgether.jsonl", "remoteleaf.jsonl", "web3career.jsonl",
     "smallremote.jsonl", "nicheboards.jsonl", "careerjet.jsonl",
     # International:
-    "intlboards.jsonl", "intlboards_torre.jsonl", "intlmisc.jsonl",
-    "arbeitsagentur.jsonl",
+    # (intlboards_torre.jsonl removed 2026-11-10: no script writes it, and
+    # it printed "(missing ...)" on every build.)
+    # (intlboards.jsonl, intlmisc.jsonl and arbeitsagentur.jsonl removed
+    # 2026-11-10: their families are DEFAULT_OFF, nothing has
+    # re-fetched them since 2026-07-29, and ~185k of their rows -- mostly
+    # outside the US -- were still being merged.  The files stay on disk;
+    # `--only intl` refreshes them, and re-listing them here merges them again.)
     # wttj_fetch.py, added 2026-09-02: the whole Welcome to the Jungle jobs
     # index, 88,432 postings at 100% coverage, of which 18,132 are US.  It
     # supersedes the wttj rows inside intlmisc.jsonl (that source is
@@ -82,7 +88,9 @@ INCLUDE = [
     # collapse on job_id here.
     "wttj.jsonl",
     # Key-gated (produce rows only once the user's free keys are in the env):
-    "usajobs.jsonl", "adzuna.jsonl",
+    # adzuna.jsonl removed 2026-11-10 for the same reason (keyed family, off
+    # by default, last fetched 2026-07-29).
+    "usajobs.jsonl",
 
     # --- added 2026-08-20: families host_census.py surfaced ------------------
     # None of these had ever appeared in a census, because every census in this
@@ -127,6 +135,28 @@ INCLUDE = [
     # the apply.workable.com key, so covered employers would double-count.
     # Measured on the first pages: ~78% of postings were already covered.
     "workable_dir.jsonl",
+
+    # --- added 2026-10-23: Workable's XML syndication feed --------------------
+    # workable_feed_fetch.py reads www.workable.com/boards/workable.xml, one
+    # request: 108,018 postings worldwide, employer-dated.  It is a SUBSET of
+    # what employers publish (45-63% of ats-workable's rows appear in it), so
+    # it rides alongside the board chain.  Listed AFTER ats_all_workable.jsonl
+    # on purpose (first-wins): the fetcher copies the board chain's apply_url
+    # for every shortcode that chain holds, so those rows fold into it.
+    "workable_feed.jsonl",
+
+    # --- added 2026-11-10: Dice + Robert Half (staffing_fetch.py) ------------
+    # Fetched every night since 2026-09-30 and never read: the build printed
+    # "!! NOT IN INCLUDE: staffing.jsonl" on every run (5,426 rows on 11-09,
+    # AI-query-scoped).  98% of its apply_urls are www.dice.com job pages, i.e.
+    # the aggregator self-redirect shape, so dice.com went into
+    # all_jobs_build.AGGREGATOR_URL_HOSTS in the same change.  Robert Half's
+    # rows (90) are the agency's own postings and keep their URL key.
+    "staffing.jsonl",
+
+    # --- added 2026-11-18: Plan 3 source pipes -------------------------------
+    "nlx.jsonl", "builtin.jsonl", "bigtech.jsonl", "startupboards.jsonl",
+    "sitemap_jobs.jsonl",
 ]
 # which sources carry full-time as well as contingent roles
 FT_SOURCES = {"bullhorn", "ashby", "smartrecruiters", "recruitee", "breezy",
@@ -146,8 +176,13 @@ FT_SOURCES = {"bullhorn", "ashby", "smartrecruiters", "recruitee", "breezy",
               "npo-80000hours", "npo-chronicle", "npo-foundationlist",
               "npo-idealist", "npo-impactpool", "npo-insidehighered",
               "npo-philanthropy", "npo-workforgood",
-              # Workable's directory carries every employment type.
-              "workable-dir"}
+              # Workable's directory and its XML feed carry every
+              # employment type.
+              "workable-dir", "workable-feed",
+              # Plan 3 (2026-11-18): career sites and boards that carry
+              # salaried full-time roles.
+              "nlx", "builtin", "amazon", "apple", "simplify", "wellfound",
+              "sitemap"}
 
 
 def safe(v):
@@ -177,18 +212,22 @@ _I = {c: i for i, c in enumerate(cc.COLUMNS)}
 _SRC, _BOARD, _JOB_ID = _I["source"], _I["board"], _I["job_id"]
 _TITLE, _POSTED, _COMPANY = _I["title"], _I["posted"], _I["company"]
 _APPLY, _LOC = _I["apply_url"], _I["location"]
+_SEEN = _I["seen_on"]
 _SRCS = _COLN  # None = just {row[_SRC]}; a set once a merge has happened
 _ROW_KEYS = tuple(cc.COLUMNS) + ("\x00sources",)  # never a JSON key -> None
 _MERGE_I = tuple(_I[k] for k in (
     "apply_url", "location", "city", "state", "country",
     "salary_min", "salary_max", "salary_currency", "work_mode"))
+_GEO_BLOCK_I = tuple(_I[k] for k in ("location", "city", "state", "country"))
+_GEO_MODE_I = tuple(_I[k] for k in ("work_mode", "remote"))
+_JOBURL = _I["job_url"]
 # Low-cardinality columns whose string values repeat across millions of rows.
 # sys.intern is applied ONLY to str values: salary_* arrive as int, float and
 # str, remote as bool, job_id often as int.
 _INTERN_I = tuple(_I[c] for c in (
     "source", "source_type", "company", "employment_type", "work_mode",
     "location", "city", "state", "country", "remote", "salary_currency",
-    "salary_period", "posted", "board", "board_url", "delisted_on")
+    "salary_period", "posted", "board", "board_url", "delisted_on", "seen_on")
     if c in _I)
 
 
@@ -211,6 +250,20 @@ def _merge(a, b):
         sa.update(sb)
     if (b[_POSTED] or "") > (a[_POSTED] or ""):
         a[_POSTED] = b[_POSTED]
+    # seen_on: the lexically larger non-blank date wins; blank never overwrites.
+    if (b[_SEEN] or "") > (a[_SEEN] or ""):
+        a[_SEEN] = b[_SEEN]
+    if (cc.placeholder_location(a[_LOC]) and not cc.placeholder_location(b[_LOC])
+            and (republisher.is_republished(a[_SRC], a[_APPLY], a[_JOBURL])
+                 or not republisher.is_republished(b[_SRC], b[_APPLY], b[_JOBURL]))):
+        # location block from b; a blank b value never overwrites; work_mode and
+        # remote only fill a blank, and a republisher b never overrides an employer a.
+        for i in _GEO_BLOCK_I:
+            if b[i]:
+                a[i] = b[i]
+        for i in _GEO_MODE_I:
+            if not a[i] and b[i]:
+                a[i] = b[i]
     for i in _MERGE_I:
         if not a[i] and b[i]:
             a[i] = b[i]
@@ -242,7 +295,11 @@ def warn_unlisted():
     listed = set(INCLUDE)
     # Deliberately superseded by their *_all.jsonl counterparts (see the module
     # docstring) — skipped on purpose, so they must not be reported as strays.
-    known_skip = {"boards.jsonl", "phenom.jsonl", "bullhorn.jsonl"}
+    known_skip = {"boards.jsonl", "phenom.jsonl", "bullhorn.jsonl",
+                  # dropped from INCLUDE on purpose 2026-11-10 (stale, off-
+                  # by-default families) -- see the note in INCLUDE.
+                  "intlboards.jsonl", "intlmisc.jsonl", "arbeitsagentur.jsonl",
+                  "adzuna.jsonl"}
     stray = []
     for path in sorted(glob.glob(os.path.join(cc.NORM_DIR, "*.jsonl"))):
         name = os.path.basename(path)
@@ -258,17 +315,117 @@ def warn_unlisted():
     for name, n in stray:
         print(f"  !! NOT IN INCLUDE: {name} ({n} rows) — add it or it is "
               f"silently dropped", flush=True)
+    for name in empty_include_warnings(cc.NORM_DIR):
+        print(f"  !! EMPTY INCLUDE FILE: {name} is 0 bytes — its pipe wrote "
+              f"nothing (add it to EMPTY_OK only if that is by design)",
+              flush=True)
     return stray
 
 
+# INCLUDE files that are 0 bytes ON PURPOSE: successfactors_fetch is inert
+# (career{N} hosts answer robots Disallow: /), it only touches its output.
+EMPTY_OK = {"successfactors.jsonl"}
+
+
+def empty_include_warnings(norm_dir):
+    """INCLUDE files present in norm_dir at 0 bytes and not in EMPTY_OK.  A pipe
+    that crashed after truncating its output reads as a healthy (empty) source."""
+    out = []
+    for name in INCLUDE:
+        path = os.path.join(norm_dir, name)
+        try:
+            if os.path.getsize(path) == 0 and name not in EMPTY_OK:
+                out.append(name)
+        except OSError:
+            continue
+    return out
+
+
+PER_FILE_LAST = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "logs", "bh_per_file_last.json")
+
+
+def _print_per_file(per_file):
+    """Raw rows per INCLUDE file, against the previous build.
+
+    Until 2026-11-10 this tally existed only inside the workbook, which has
+    been off by default since 09-04, so a source falling to zero (themuse on
+    11-09) or shrinking by two thirds (manatal since 10-15) left no trace in
+    any log.  Printed every run now, with the previous build's figure beside
+    it and a SHRANK line for any file that lost more than a quarter.
+    """
+    try:
+        with open(PER_FILE_LAST, encoding="utf-8") as f:
+            prev = json.load(f)
+    except (OSError, ValueError):
+        prev = {}
+    print("rows per INCLUDE file (raw, before dedupe):", flush=True)
+    for nm, n in sorted(per_file.items(), key=lambda kv: -kv[1]):
+        p = prev.get(nm)
+        cmp = "" if p is None else f"  (prev {p:,}, {n - p:+,})"
+        print(f"  {nm:<34} {n:>10,}{cmp}", flush=True)
+    for nm, n in per_file.items():
+        p = prev.get(nm)
+        if p and n < 0.75 * p:
+            print(f"  !! SHRANK: {nm} {p:,} -> {n:,} ({n / p - 1:+.0%})",
+                  flush=True)
+    for nm in sorted(set(prev) - set(per_file)):
+        print(f"  !! GONE: {nm} had {prev[nm]:,} rows last build", flush=True)
+    try:
+        os.makedirs(os.path.dirname(PER_FILE_LAST), exist_ok=True)
+        tmp = PER_FILE_LAST + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(per_file, f, indent=1, sort_keys=True)
+        os.replace(tmp, PER_FILE_LAST)
+    except OSError as e:
+        print(f"  (could not save per-file tally: {e})", flush=True)
+
+
+FETCH_OK_NAME = "_fetch_ok.json"
+
+
+def load_fetch_ok(norm_dir=None):
+    """The run_all ledger {jsonl: {last_ok, last_status, at}}; {} if absent or
+    unreadable (a missing ledger must never block a build)."""
+    try:
+        with open(os.path.join(norm_dir or cc.NORM_DIR, FETCH_OK_NAME),
+                  encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def clamp_seen(row, fetch_ok, fname):
+    """A source whose last fetch was not ok (zero/frozen/failed/restored) must
+    not stamp rows as freshly seen: cap seen_on at the file's last_ok date.
+    A file absent from the ledger, or with no last_ok yet, is left alone."""
+    e = (fetch_ok or {}).get(fname)
+    if not e or e.get("last_status") == "ok":
+        return row
+    last_ok = str(e.get("last_ok") or "")
+    so = str(row.get("seen_on") or "")     # a non-str seen_on never raises
+    if last_ok and so and so > last_ok:
+        row["seen_on"] = last_ok
+    return row
+
+
 def main():
+    fetch_ok = load_fetch_ok()
     by_id = {}
     raw = dup_id = 0
     seq = 0   # key for rows with no job_id: unique, never a tuple
     per_file = {}
     warn_unlisted()
+    # Sources whose fetch has failed for cc.RETIRE_DAYS (themuse, walled since
+    # 2026-11-09) are left out until a fetch succeeds again.
+    retired = cc.retired_files()
     for name in INCLUDE:
         path = os.path.join(cc.NORM_DIR, name)
+        if name in retired:
+            print(f"  (retired {name}: no ok fetch since {retired[name]}; "
+                  f"left out until one succeeds)", flush=True)
+            continue
         if not os.path.exists(path):
             print(f"  (missing {name})", flush=True)
             continue
@@ -283,7 +440,7 @@ def main():
                     continue
                 if not (r.get("title") and str(r.get("title")).strip()):
                     continue
-                row = _row(r)
+                row = _row(clamp_seen(r, fetch_ok, name))
                 jid = row[_JOB_ID]
                 # board-scoped: bamboohr/bullhorn reuse per-board integer ids,
                 # so (source, job_id) alone over-merges across agencies.
@@ -301,6 +458,7 @@ def main():
                     by_id[seq] = row
         per_file[name] = n
     after_id = len(by_id)
+    _print_per_file(per_file)
 
     by_key = {}
     for row in by_id.values():

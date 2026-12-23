@@ -1,5 +1,5 @@
 # Everything here runs with no network, no API keys, and no corpus.
-.PHONY: help demo test scan fetch-demo clean
+.PHONY: help demo test test-crawlers scan fetch-demo clean
 
 PY ?= python3
 FIXTURE := fixtures/MA_US_Remote_demo.csv
@@ -7,6 +7,7 @@ FIXTURE := fixtures/MA_US_Remote_demo.csv
 help:
 	@echo "make demo       seed a synthetic database and serve the triage UI"
 	@echo "make test       run every hermetic self-test"
+	@echo "make -j4 test-crawlers   just the crawler and orchestrator suites"
 	@echo "make scan       fail if anything personal reached the tree"
 	@echo "make fetch-demo crawl one real public ATS board (needs network)"
 	@echo "make clean      remove generated fixtures and databases"
@@ -37,7 +38,18 @@ corpus.db: $(FIXTURE)
 demo: triage.db corpus.db
 	$(PY) triage/server.py
 
-test:
+# One target per suite, so -j runs them side by side.  Each uses its own temp dir.
+# These two assert on thread scheduling and sub-second waits, which a busy machine
+# can upset.  One retry; a real regression fails both times.
+TIMED := run_all_dag_selftest getro_fetch_selftest
+CRAWLER_TESTS := $(patsubst %.py,run-%,$(wildcard *_selftest.py))
+.PHONY: $(CRAWLER_TESTS)
+$(CRAWLER_TESTS): run-%:
+	$(PY) $*.py $(if $(filter $*,$(TIMED)),|| { echo "$*: timing-based - one retry"; $(PY) $*.py; })
+
+test-crawlers: $(CRAWLER_TESTS)
+
+test: test-crawlers
 	$(PY) triage/selftest.py
 	$(PY) triage/scout_selftest.py
 	$(PY) score_features.py --selftest

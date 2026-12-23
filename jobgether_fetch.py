@@ -192,6 +192,8 @@ def _ok():
 
 # ---- http ------------------------------------------------------------------
 def budget_left():
+    if _walled[0]:
+        return False       # a wall ends the run: there is nothing to wait out
     return _deadline[0] <= 0 or time.time() < _deadline[0]
 
 
@@ -225,6 +227,56 @@ def sess():
 
 class Transient(Exception):
     """The host did not answer usefully.  NOT the same as 'no jobs'."""
+
+
+class Walled(Transient):
+    """Cloudflare's browser challenge ('Just a moment...', header
+    cf-mitigated: challenge).  Not retryable from a script, and not something
+    to work around: a browser check is the site saying no to automated
+    clients."""
+
+
+_CF_WALL = re.compile(r"Just a moment\.\.\.|cf-browser-verification|__cf_chl",
+                      re.I)
+_walled = [False]
+
+
+def _is_wall(r):
+    """Is this response Cloudflare's challenge page rather than an answer?"""
+    if r.status_code not in (403, 503):
+        return False
+    if (r.headers.get("cf-mitigated") or "").lower() == "challenge":
+        return True
+    return bool(_CF_WALL.search((r.text or "")[:4000]))
+
+
+def _hit_wall(r, what):
+    """Record the wall (budget_left() turns False, so every phase stops) and
+    raise Walled for this caller.  Prints once."""
+    with _rate_lock:
+        first = not _walled[0]
+        _walled[0] = True
+    if first:
+        print("    WALLED: Cloudflare challenge (HTTP %d) on %s -- stopping"
+              % (r.status_code, what), flush=True)
+    raise Walled("cloudflare challenge (HTTP %d)" % r.status_code)
+
+
+def walled():
+    """One probe before anything else: is the search API behind the
+    challenge?
+
+    Added 2026-12-18.  From 12-14 every request answered 403 'Just a
+    moment...' (cf-mitigated: challenge); api() retried each one 6x with
+    sleeps, so each run spent its whole 90-minute budget, wrote 0 rows and
+    exited 0.  Now a walled run ends in seconds with exit 1, as themuse's
+    has since 2026-11-10.
+    """
+    try:
+        r = sess().get(API, params={"page": 1}, timeout=30)
+    except requests.RequestException:
+        return False        # a network blip is not a wall; let api() retry
+    return _is_wall(r)
 
 
 def _cool(resp):
@@ -286,6 +338,8 @@ def api(**params):
             _cool(r)
             last = "429"
             continue
+        if _is_wall(r):
+            _hit_wall(r, "the search API")
         if r.status_code == 400:
             # the only loud failure this API has: a malformed company id.
             return {"__bad__": True, "data": [], "total": 0}
@@ -345,6 +399,8 @@ def landing_company(slug):
             _cool(r)
             last = "429"
             continue
+        if _is_wall(r):
+            _hit_wall(r, "a company landing page")
         if r.status_code == 404:
             return None, None
         if r.status_code != 200:
@@ -707,38 +763,59 @@ def _today():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def _age_days(v):
+    """Days since this partition was last crawled; never-stamped = ancient."""
+    try:
+        return (datetime.now(timezone.utc)
+                - datetime.strptime(v.get("at") or "", "%Y-%m-%d")
+                .replace(tzinfo=timezone.utc)).days
+    except ValueError:
+        return 10 ** 6         # never stamped: frozen since before the TTL
+
+
 def _expired(cid, v):
-    """Is this 'done' partition old enough, and in this run's shard, to redo?
+    """Is this 'done' partition at least TTL_DAYS old?
 
     An entry written before the TTL existed has no `at` at all; those are the
-    frozen ones, so they are the whole point and count as expired.  Sharding is
-    on the company id so a partition lands in the same bucket every run, and
-    the bucket rotates with the date -- five consecutive runs therefore cover
-    the corpus exactly once, with no run paying for more than a fifth of it.
+    frozen ones, so they count as expired.  WHICH expired partitions a run
+    takes is decided in _phase_b_round (the oldest fifth), not here.
     """
-    if not TTL_DAYS:
-        return False
-    at = v.get("at") or ""
-    try:
-        age = (datetime.now(timezone.utc)
-               - datetime.strptime(at, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-               ).days
-    except ValueError:
-        age = 10 ** 6          # never stamped: frozen since before the TTL
-    if age < TTL_DAYS:
-        return False
-    day = datetime.now(timezone.utc).toordinal()
-    try:
-        bucket = int(cid) % TTL_SHARDS
-    except (TypeError, ValueError):
-        bucket = sum(map(ord, str(cid))) % TTL_SHARDS
-    return bucket == day % TTL_SHARDS
+    return bool(TTL_DAYS) and _age_days(v) >= TTL_DAYS
+
+
+_REQUEUED = [False]      # the expired quota is taken once per process
+
+
+def _requeue_quota():
+    """How many expired partitions one run re-crawls: a fifth of the corpus.
+
+    Until 2026-11-10 the fifth was chosen by bucket = cid % 5 == today % 5,
+    and a partition qualified only if its bucket came up AND it was >= 7
+    days old.  Its bucket comes up every 5 days -- at age 5, too young -- so
+    the effective cadence was 10 days with whole dead runs, and runs that
+    are not daily miss buckets outright: 0 rows on 10-15, 10-26, 10-28 and
+    11-06, and one fifth went 30 days.  Oldest-first by `at` has no beat
+    with the run calendar and never skips anyone.
+    """
+    n = len(_state["companies_by_id"])
+    return max(1, -(-n // max(1, TTL_SHARDS)))
 
 
 def _phase_b_round(pool, out, rnd):
     with _lock:
-        todo = [(cid, dict(v)) for cid, v in _state["companies_by_id"].items()
-                if v.get("status") != "done" or _expired(cid, v)]
+        items = list(_state["companies_by_id"].items())
+        pending = [(cid, dict(v)) for cid, v in items
+                   if v.get("status") != "done"]
+        expired = sorted(((cid, dict(v)) for cid, v in items
+                          if v.get("status") == "done" and _expired(cid, v)),
+                         key=lambda it: -_age_days(it[1]))
+        # The FIRST round of the run takes the oldest quota of the expired;
+        # later rounds -- and the second phase_b() call main() makes -- only
+        # retry what is still pending.  Keyed on a per-process flag, not on
+        # rnd == 1: phase_b runs twice per run and would take two quotas.
+        take = not _REQUEUED[0]
+        _REQUEUED[0] = True
+        todo = pending + (expired[:_requeue_quota()] if take else [])
     if LIMIT:
         todo = todo[:LIMIT]
     print("phase B round %d: %d company partitions known, %d to crawl"
@@ -857,6 +934,14 @@ def phase_d(pool, out, cap=D_MAX):
 
 def main():
     global _state
+    if walled():
+        print("jobgether_fetch: ABORT -- jobgether.com answers the search API "
+              "with a Cloudflare browser challenge (403 'Just a moment...').  "
+              "0 rows; jobgether.jsonl and the state file are left as they "
+              "are.", flush=True)
+        print("\nDONE jobgether_fetch: 0 rows written this run (walled)",
+              flush=True)
+        return 1
     if MAX_MIN:
         _deadline[0] = time.time() + MAX_MIN * 60
     _state = load_state()
@@ -898,6 +983,11 @@ def main():
           "failures" % (ndone, npend, _n429[0], _nfail[0]), flush=True)
     if npend:
         print("  re-run to finish — state in %s" % STATE, flush=True)
+    if _walled[0]:
+        # Walled part-way: exit 1 only if the run brought nothing, so rows
+        # written before the challenge still count as a fresh fetch.
+        print("  stopped at a Cloudflare challenge (walled)", flush=True)
+        return 0 if _rows[0] else 1
     return 0
 
 

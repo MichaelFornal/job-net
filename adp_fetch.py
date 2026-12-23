@@ -104,6 +104,7 @@ import time
 import requests
 
 import contract_common as cc
+import state_refresh
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TENANTS = os.path.join(BASE, "tenants", "adp.csv")
@@ -361,16 +362,21 @@ def build_company_map():
     scan happens once.  Absent or unreadable, rows fall back to the cid, which
     is ugly in a workbook but never wrong.
     """
+    old = {}
     if os.path.exists(COMPANY_MAP):
         try:
             with open(COMPANY_MAP, encoding="utf-8") as f:
-                return json.load(f)
+                old = json.load(f)
         except (OSError, ValueError):
-            pass
+            old = {}
+        # Fresh enough (< 7 days): use as is.  Older: rebuild below and merge
+        # the old map in, so names learned earlier survive a thin scan.
+        if old and time.time() - os.path.getmtime(COMPANY_MAP) < 7 * 86400:
+            return old
     if not os.path.exists(MASTER):
         print("  no all_jobs_master.csv — company falls back to cid",
               flush=True)
-        return {}
+        return old
     print("  building %s from the corpus (one-time scan)..."
           % os.path.basename(COMPANY_MAP), flush=True)
     csv.field_size_limit(sys.maxsize // 4)
@@ -397,9 +403,10 @@ def build_company_map():
     except (OSError, ValueError, StopIteration) as e:
         print("  corpus scan failed (%s) — company falls back to cid" % e,
               flush=True)
-        return {}
-    out = {k: max(v.items(), key=lambda kv: (kv[1], kv[0]))[0]
-           for k, v in tally.items()}
+        return old
+    out = dict(old)
+    out.update({k: max(v.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                for k, v in tally.items()})
     tmp = COMPANY_MAP + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=0, sort_keys=True)
@@ -415,7 +422,7 @@ def work(cid, company, writer):
             reqs = fetch_board(cid)
         except Dead:
             with _lock:
-                _state[cid] = "dead"
+                _state[cid] = state_refresh.dead_mark("gone", state_refresh.now_iso())
                 _counts["dead"] += 1
             return
         except Exception as e:                       # noqa: BLE001
@@ -455,7 +462,8 @@ def main():
     with open(TENANTS, newline="", encoding="utf-8") as f:
         tenants = [r["tenant"].strip() for r in csv.DictReader(f)
                    if (r.get("tenant") or "").strip()]
-    todo = [t for t in tenants if _state.get(t) not in ("done", "dead")]
+    todo = [t for t in tenants if not (_state.get(t) == "done"
+                                       or state_refresh.settled_dead(_state.get(t), key=t))]
     random.shuffle(todo)
     resolved = len(tenants) - len(todo)
     if LIMIT:

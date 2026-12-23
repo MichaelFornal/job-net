@@ -3,49 +3,40 @@
 
 country is blank on ~52% of remote rows and inconsistent where present
 ('US' / 'USA' / 'United States' / 'us'), so location and state are used as
-fallbacks. Country codes in this corpus are ISO-2, which means 'CA' is Canada
-(not California), 'DE' is Germany, 'IN' is India -- so two-letter tokens are
-only ever read as US states out of the state field or a ', XX' location
-segment, never out of country.
+fallbacks.  Country codes in this corpus are ISO-2, so 'CA' is Canada, 'DE' is
+Germany, 'IN' is India -- and a country field that holds a code which is also a
+US state code ('CA', 'MA', 'IN', ...) is read as US ONLY with proof: the state
+field equals the code, or the location carries a US/USA/United States marker
+and names that state, or one segment has the US form "<words>, <code>".  A
+non-empty state field that is not a US state ("AB", "GJ") means foreign.  The
+verdict comes from us_geo.country_class.
 """
 import re
 
+import us_geo as US_GEO
+
 US_COUNTRY = {
-    "us", "usa", "u.s.", "u.s.a.", "united states", "united states of america",
-    "usa.", "united-states", "us.", "america",
+    "us", "usa", "united states", "united states of america",
+    "united-states", "america",
 }
 
-STATE_NAMES = [
-    "alabama", "alaska", "arizona", "arkansas", "california", "colorado",
-    "connecticut", "delaware", "florida", "georgia", "hawaii", "idaho",
-    "illinois", "indiana", "iowa", "kansas", "kentucky", "louisiana", "maine",
-    "maryland", "massachusetts", "michigan", "minnesota", "mississippi",
-    "missouri", "montana", "nebraska", "nevada", "new hampshire", "new jersey",
-    "new mexico", "new york", "north carolina", "north dakota", "ohio",
-    "oklahoma", "oregon", "pennsylvania", "rhode island", "south carolina",
-    "south dakota", "tennessee", "texas", "utah", "vermont", "virginia",
-    "washington", "west virginia", "wisconsin", "wyoming",
-    "district of columbia", "puerto rico",
-]
-STATE_ABBR = {
-    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID",
-    "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS",
-    "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK",
-    "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV",
-    "WI", "WY", "DC", "PR",
-}
+STATE_NAMES = list(US_GEO.STATE_CODES.values())
+STATE_ABBR = set(US_GEO.STATE_CODES)
 
 # strong = unambiguous "this is the United States" wording.
 # Split case-insensitive (unambiguous words) from case-sensitive (the bare
 # 'US' token, so the English pronoun 'us' in e.g. 'come join us' can't fire).
+# "us only" moved to the case-insensitive side 2026-12-20 (geo-funnel F3): the
+# case-sensitive `US\s*only` missed "US Only" / "US ONLY", and "us only" is not
+# a pronoun use anyone writes in a location field.
 STRONG_US_CI_RE = re.compile(
     r"united states of america|united states|\bu\.?s\.?a\b|\busa\b"
-    r"|\bu\.s\.\B|\bus[- ]based\b|\bnationwide\b",
+    r"|\bu\.s\.\B|\bus[- ]based\b|\bnationwide\b|\bus\s*only\b",
     re.I)
 _SEP = r"\s*[-–—,/|()]*\s*"
 STRONG_US_CS_RE = re.compile(
     r"\(US\)|\bUS" + _SEP + r"[Rr]emote\b|\b[Rr]emote" + _SEP + r"US\b"
-    r"|\bUS\s*only\b|\bUSA\b")
+    r"|\bUSA\b")
 # ', TX' / ', TX ' / ', TX;' style segments -- uppercase only
 ABBR_RE = re.compile(r",\s*([A-Z]{2})(?=\b)")
 STATE_NAME_RE = re.compile(
@@ -60,35 +51,36 @@ def _strong(loc):
 
 
 def _norm_country(c):
-    return c.strip().strip(".").lower()
+    # All dots out, not just the ends (2026-11-10).  strip(".") turned
+    # "U.S.A." into "u.s.a" and "U.S." into "u.s", neither of which is in
+    # US_COUNTRY -- so both spellings read as a FOREIGN country.
+    return c.strip().lower().replace(".", "").strip()
 
 
 def us_basis(country, state, location):
     """Return '' (not US), or the reason this row is US-remote-eligible:
     'country' | 'state' | 'location' | 'worldwide-open'."""
-    c = _norm_country(country)
     st = (state or "").strip()
     loc = location or ""
 
-    if c in US_COUNTRY:
+    cls = US_GEO.country_class(country, loc, st)
+    if cls == "US":
         return "country"
-
-    foreign = bool(c) and c not in US_COUNTRY
-    if foreign:
+    if cls == "FOREIGN":
         # an explicit foreign country only yields to unambiguous US wording
         # (multi-country postings like 'Canada; United States')
         return "location" if _strong(loc) else ""
 
     # country blank from here on
-    if st.upper() in STATE_ABBR or st.strip().lower() in STATE_NAMES:
+    if st.upper() in STATE_ABBR or st.lower() in STATE_NAMES:
         return "state"
-    if _strong(loc):
+    if _strong(loc) or STATE_NAME_RE.search(loc) or US_GEO.states_in(loc):
         return "location"
-    if STATE_NAME_RE.search(loc):
-        return "location"
-    for m in ABBR_RE.finditer(loc):
-        if m.group(1) in STATE_ABBR:
+    for seg in loc.split(";"):
+        if US_GEO.US_WORD_SHAPE_RE.search(seg.strip()):
             return "location"
+    if US_GEO.US_REGION_RE.search(loc):
+        return "location"
     if WORLD_RE.search(loc):
         return "worldwide-open"
     return ""

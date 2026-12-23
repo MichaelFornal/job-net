@@ -27,6 +27,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
+import jd_capture
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 BOARDS_CSV = os.path.join(BASE, "lever_job_boards.csv")
 OUT_JSONL = os.path.join(BASE, "lever_all_jobs.jsonl")
@@ -102,6 +104,16 @@ def fetch_board(board):
         if batch is None:
             return None  # gone
         for j in batch:
+            # Lever splits the posting across several fields and the useful half
+            # is `lists` (the bulleted requirement blocks), which is exactly what
+            # a requirements parser needs and what descriptionPlain omits.
+            jd_capture.capture(
+                "lever", slug, j.get("id"), j.get("hostedUrl"),
+                (j.get("descriptionPlain") or j.get("description"),
+                 j.get("additionalPlain") or j.get("additional"),
+                 "\n".join(f"{(l or {}).get('text','')}: "
+                            f"{(l or {}).get('content','')}"
+                            for l in (j.get("lists") or []))))
             for k in STRIP:
                 j.pop(k, None)
         jobs.extend(batch)
@@ -179,9 +191,13 @@ def main():
                     print(f"  {ndone}/{len(todo)} boards | {total} jobs "
                           f"| eta {eta:.0f}m", flush=True)
     out.close()
+    # Flush the JD buffer before exiting: capture() batches at 200 rows,
+    # so without this the tail of every run is silently dropped.  No-op
+    # unless JB_CAPTURE_JD is set.
+    jd_capture.flush()
     print(f"\nDone. {total} job rows in {OUT_JSONL}; {nfail} boards failed"
           + (" (re-run to retry)" if nfail else ""), flush=True)
-    # Matches greenhouse_fetch_jobs.py — see lever_probe_boards.py.
+    # Matches greenhouse_fetch_jobs.py:176 — see lever_probe_boards.py.
     raise SystemExit(1 if nfail else 0)
 
 

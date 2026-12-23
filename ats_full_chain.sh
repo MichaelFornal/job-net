@@ -12,7 +12,8 @@
 # duplicates; the delisting merge measures its shrink guard against the CURRENT
 # live row count, and an inflated denominator would make a healthy sweep look
 # like a 50% loss and trip a refusal on every platform.
-cd /Users/michaelfornal/Documents/jb || exit 1
+. "$(dirname "$0")/detach_self.sh"   # nohup'd? outlive the launching session (see file)
+cd "$(dirname "$0")" || exit 1
 set -x
 RID="full-$(date -u +%Y%m%dT%H%M%SZ)"
 
@@ -34,9 +35,12 @@ ATS_PLATFORMS=ashby,smartrecruiters,recruitee,breezy,bamboohr,jazzhr,teamtailor 
 ATS_RUN_ID="$RID" JZ_NO_DETAIL=1 ATS_DELIST=all ATS_BUDGET_MIN=45 \
   python3 ats_fetch.py 2>&1 | tail -40
 
-# 5. workable — still on its first crawl, tier expiry does not apply
+# 5. workable — the XML feed first (it writes the stale-board list), then the
+#    board pass on its own tier cycles; same settings as run_all's chain
 echo "=== WORKABLE PASS $(date -u +%T) ==="
+python3 workable_feed_fetch.py 2>&1 | tail -3
 ATS_KEEP_ALL=1 ATS_PLATFORMS=workable \
+ATS_WARM_CYCLE=6 ATS_COLD_CYCLE=60 ATS_DIRTY=workable_feed_dirty.json \
 ATS_STATE=ats_all_workable_state.json \
 ATS_LEDGER=ats_workable_yield_ledger.json \
 ATS_RPS=workable:2 ATS_CONC=workable:4 ATS_WORKERS=8 \

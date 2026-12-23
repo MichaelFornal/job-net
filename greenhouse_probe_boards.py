@@ -30,6 +30,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
+import probe_common as pc          # the re-probe TTL; see its docstring
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 CAND_CSV = os.path.join(BASE, "greenhouse_candidates.csv")
 RESULTS_CSV = os.path.join(BASE, "greenhouse_probe_results.csv")
@@ -45,7 +47,7 @@ API = "https://boards-api.greenhouse.io/v1/boards/"
 SITE = "https://job-boards.greenhouse.io/"
 
 RES_COLS = ["token", "status", "company", "board_url", "api_url",
-            "eu_hint", "sources", "detail"]
+            "eu_hint", "sources", "detail", pc.COL]
 
 _lock = threading.Lock()
 _rate_lock = threading.Lock()
@@ -126,17 +128,30 @@ def main():
     with open(CAND_CSV, encoding="utf-8") as f:
         cands = list(csv.DictReader(f))
 
+    ttl = pc.ttl_days()
     done = set()
     keep_rows = []
+    prev = []
     if os.path.exists(RESULTS_CSV):
         with open(RESULTS_CSV, encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                if row["status"] in ("live", "dead"):
+                prev.append(row)
+                st = row.get("status")
+                if st not in ("live", "dead"):
+                    continue           # error row -> re-probe, as it always did
+                # `dead` is the verdict that goes stale: a company that adopted
+                # Greenhouse after the last probe is invisible until we re-ask.
+                # A row past its TTL is deliberately NOT kept -- it is about to
+                # be re-probed and re-appended, and keeping it would duplicate.
+                if st == "live" or not pc.expired(row, ttl):
                     done.add(row["token"])
                     keep_rows.append([row.get(c, "") for c in RES_COLS])
     todo = [c for c in cands if c["token"] not in done]
+    nlive, nfresh, nexp, nother = pc.census(prev, ttl)
     print(f"{len(cands)} candidates, {len(done)} already classified, "
           f"{len(todo)} to probe", flush=True)
+    print(f"  re-probe TTL {ttl:g}d: {nlive} live kept, {nfresh} dead still "
+          f"fresh, {nexp} dead expired, {nother} unclassified", flush=True)
 
     # rewrite results file with only the kept (non-error) rows
     with open(RESULTS_CSV, "w", newline="", encoding="utf-8") as f:
@@ -158,7 +173,7 @@ def main():
                 row = [token, "error", "", "", "", "", "",
                        f"unexpected {type(e).__name__}: {e}"]
             with _lock:
-                w.writerow(row)
+                w.writerow(list(row) + [pc.stamp()])
                 _counts[row[1]] = _counts.get(row[1], 0) + 1
                 out.flush()
                 ndone += 1

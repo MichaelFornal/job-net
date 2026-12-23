@@ -285,6 +285,8 @@ const S = {
 let flushTimer = null;
 const filtered = () => !!S.q || FKEYS.some(k => S.f[k]);
 
+// A posting's link is third-party text: only a web or mail link may reach an href.
+const link = c => [c.apply_url, c.job_url].find(u => /^(https?:\/\/|mailto:)/i.test(u || '')) || '';
 const esc = s => (s == null ? '' : String(s)).replace(/[&<>"]/g,
   c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
 
@@ -396,7 +398,7 @@ function rowHTML(c, idx) {
   // an application that was sent, so this rides alongside the mark rather than replacing it.
   if (c.outcome) pills.push([c.outcome + (c.outcome_at ? ' ' + c.outcome_at : ''),
                              OUTCOME_PILL[c.outcome] || 'info']);
-  const url = c.apply_url || c.job_url;
+  const url = link(c);
   const cls = ['row', 's-' + c.status];
   if (idx === S.i) cls.push('sel');
   if (!LIVE(c.status)) cls.push('done');
@@ -641,8 +643,7 @@ function move(d) {
 
 function openSel() {
   const c = S.jobs[S.i];
-  if (c && (c.apply_url || c.job_url))
-    window.open(c.apply_url || c.job_url, '_blank', 'noopener');
+  if (c && link(c)) window.open(link(c), '_blank', 'noopener');
 }
 
 /* ------------------------------------------------------------------- keys */

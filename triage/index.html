@@ -482,6 +482,8 @@ const SCOUT = 'scout';
 let flushTimer = null;
 
 /* ---------------------------------------------------------------- rendering */
+// A posting's link is third-party text: only a web or mail link may reach an href.
+const link = c => [c.apply_url, c.job_url].find(u => /^(https?:\/\/|mailto:)/i.test(u || '')) || '';
 const esc = s => (s == null ? '' : String(s)).replace(/[&<>"]/g,
   c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
 
@@ -710,7 +712,7 @@ function renderCard() {
   add('company', [c.company_stage, c.company_size, c.company_industry]
       .filter(Boolean).join(' · '));
   add('seniority', c.seniority);
-  const url = c.apply_url || c.job_url;
+  const url = link(c);
   if (url) meta.push(`<dt>apply</dt><dd><a href="${esc(url)}" target="_blank"
     rel="noopener">${esc(url.slice(0, 78))}</a></dd>`);
 
@@ -1471,7 +1473,7 @@ async function scoutAct(what) {
 // because you just press it again, a CLICK that appears to do nothing reads as
 // a broken cell.
 function openCard(c) {
-  const url = c && (c.apply_url || c.job_url);
+  const url = c && link(c);
   if (!url) return toast('no link on this row');
   window.open(url, '_blank', 'noopener');
 }

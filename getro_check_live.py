@@ -37,8 +37,8 @@ SRC = sys.argv[1] if len(sys.argv) > 1 else (
     "getro_all_collections.jsonl"
     if os.path.exists("getro_all_collections.jsonl")
     else "getro_collections.jsonl")
-OUT = "/Users/michaelfornal/Documents/jb/getro_job_boards.csv"
-URLS = "/Users/michaelfornal/Documents/jb/getro_boards_urls.txt"
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "getro_job_boards.csv")
+URLS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "getro_boards_urls.txt")
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 API = "https://api.getro.com/api/v2/collections/{cid}/search/jobs"
@@ -53,6 +53,21 @@ API = "https://api.getro.com/api/v2/collections/{cid}/search/jobs"
 # The old front-end probe excluded them only by accident (all three happened to
 # be dead_URLError); this makes it deliberate.
 PDL_FETCHER_CIDS = {"12896", "8012", "13655"}
+
+# Collections that answer the API but must not be fetched, with the reason.
+# Recorded as status "skipped_<why>", so getro_fetch_jobs (live only) never
+# queues them and the run stops printing "1 boards failed" for a known case.
+#
+# 55763 Lifepoint Health, measured 2026-11-10: api_jobs 239,226, past getro's
+# 200,000-row window, so getro_fetch_jobs paged 200 pages and then threw the
+# board away on HTTP 400 -- every run on record.  It is NOT a 239k-job board:
+# 55 of its 84 "companies" (Dignity Health East Valley Rehab, Atlantic Health
+# System, Baptist Health Rehab ...) carry the SAME ~3,838-job hospital feed --
+# 198 of the first 200 job URLs identical between two of them.  ~31k distinct
+# clinical postings (RN, lab assistant, COTA), and because every copy carries a
+# different company name, a split fetch would land ~211k cross-company
+# duplicates in the master.  Revisit only if the feed is de-duplicated by URL.
+SKIP_CIDS = {"55763": "dup_feed"}
 
 # 6 workers, not 12.  The old sweep fanned out across 845 DIFFERENT hosts; every
 # request now lands on api.getro.com, so the old concurrency would manufacture a
@@ -103,6 +118,8 @@ def check(r):
 
     if cid in PDL_FETCHER_CIDS:
         r["_status"] = "pdl_fetcher"
+    elif cid in SKIP_CIDS:
+        r["_status"] = "skipped_" + SKIP_CIDS[cid]
     else:
         status = "dead"
         for attempt in range(TRIES):

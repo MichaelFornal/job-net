@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-nicheboards_fetch.py — nine small vertical / niche job boards, one JSONL.
+nicheboards_fetch.py — twelve small vertical / niche job boards, one JSONL.
 
-All nine write into contract_norm/nicheboards.jsonl, each with its own
+All twelve write into contract_norm/nicheboards.jsonl, each with its own
 `source` value and source_type="niche_board".
 
   cryptojobslist      cryptojobslist.com        Next.js __NEXT_DATA__, ?page=N
@@ -14,6 +14,14 @@ All nine write into contract_norm/nicheboards.jsonl, each with its own
   larajobs            larajobs.com/feed         RSS with a custom job: namespace
   elixirjobs          elixirjobs.net/rss        RSS
   mindtheproduct      jobs.mindtheproduct.com   Next.js __NEXT_DATA__
+  aijobs              aijobs.com                JBoard inline window.jobsList
+  aijobsmap           aijobsmap.com             sitemap + JSON-LD (Indeed/LI mirror)
+  aiengineerjobs      aiengineerjobs.com        sitemaps + JSON-LD
+
+The last three were added 2026-09-30 from the web sweep (jb/websweep/), the
+only sweep channels whose rows were mostly NOT already in the corpus.  The two
+sitemap sources re-use parsed rows from nicheboards_page_cache.json while a
+URL's <lastmod> is unchanged; see sitemap_board().
 
 Total live inventory is under 1,000 rows, so the whole run finishes in minutes
 and every source runs to completion.  One source failing never kills another:
@@ -80,7 +88,7 @@ retried next time rather than frozen in as "no apply url".
 Env:
   NICHE_ONLY=a,b     run only these sources (implies append, no truncate)
   NICHE_RESUME=1     append and skip sources already marked ok today
-  (default)          truncate contract_norm/nicheboards.jsonl, run all nine
+  (default)          truncate contract_norm/nicheboards.jsonl, run all twelve
 """
 import html
 import json
@@ -163,6 +171,8 @@ class Http:
                 continue
             if r.status_code == 200:
                 return r
+            if kw.get("allow_redirects") is False and 300 <= r.status_code < 400:
+                return r                       # cc.get_on_host judges the hop
             if r.status_code == 429:
                 # honour Retry-After when the host bothers to send one
                 ra = r.headers.get("Retry-After")
@@ -733,8 +743,14 @@ def do_pythonorg(h, out):
     while page <= 20:
         url = f"https://www.python.org/jobs/?page={page}"
         r = h.get(url)
+        if r.status_code == 404 and page > 1:
+            break                      # walked off the end of the pager
         if r.status_code != 200:
-            break
+            # A 429/403/5xx is not the end of the feed.  This used to `break`
+            # on any non-200, so a throttle on page 2 ended the scan with one
+            # page of rows and a clean exit.
+            raise Fail(f"{url} -> HTTP {r.status_code} after {n} rows "
+                       f"(scan incomplete)")
         body = r.text
         if 'class="listing-company"' not in body:
             if page == 1:
@@ -926,6 +942,325 @@ def do_mindtheproduct(h, out):
 
 
 # --------------------------------------------------------------------------
+# 10. aijobs.com  (JBoard)
+# --------------------------------------------------------------------------
+# JBoard renders each listing page with its rows inlined as
+#   window.jobsList = window.jobsList.concat([...]);
+# carrying employer, apply_to (the employer's own ATS link, e.g. an Oracle /
+# Ashby / Workday posting) and posted_at.  One request per 30 rows, no detail
+# fetch.  Past the last page the host answers 404 with a styled page, and a
+# 404 is the end of the walk, not an error.  Found by the 2026-09-29 web sweep:
+# 7 of its 69 off-pipe finals came from here.
+JBOARD_LIST = "window.jobsList.concat("
+
+
+def jboard_rows(r, url):
+    i = r.text.find(JBOARD_LIST)
+    if i < 0:
+        raise Fail(f"{url}: HTTP {r.status_code}, no window.jobsList "
+                   f"(layout changed or blocked?)")
+    try:
+        rows, _ = json.JSONDecoder().raw_decode(r.text, i + len(JBOARD_LIST))
+    except json.JSONDecodeError as e:
+        raise Fail(f"{url}: jobsList not JSON: {e}") from e
+    return rows
+
+
+def do_aijobs(h, out):
+    n = 0
+    seen = set()
+    page = 1
+    while page <= 400:
+        url = f"https://aijobs.com/jobs?page={page}"
+        r = h.get(url)
+        if r.status_code == 404:
+            break
+        jobs = jboard_rows(r, url)
+        if not jobs:
+            break
+        fresh = 0
+        for j in jobs:
+            jid = str(j.get("id") or "")
+            if not jid or jid in seen:
+                continue
+            seen.add(jid)
+            fresh += 1
+            if j.get("status") not in (None, "active") or j.get("draft"):
+                continue
+            emp = j.get("employer") or {}
+            title = j.get("title") or ""
+            if is_junk(title, emp.get("name")):
+                continue
+            rem = bool(j.get("remote"))
+            loc = j.get("location") or ((j.get("job_location") or {}).get(
+                "name")) or ""
+            city, st, ctry = geo(loc)
+            if not ctry and loc.endswith("United States"):
+                ctry = "United States"
+            detail = "https://aijobs.com" + (j.get("job_details_path") or "")
+            apply_url = clean_url(j.get("apply_to") or "") \
+                if j.get("apply_by") == "by_link" else ""
+            if not apply_url and j.get("apply_by") == "by_email" \
+                    and "@" in (j.get("apply_to") or ""):
+                apply_url = "mailto:" + j["apply_to"]
+            jt = (j.get("job_type") or {})
+            per = (j.get("compensation_time_frame") or "").lower()
+            out.write(cc.row(
+                source="aijobs", source_type="niche_board",
+                company=emp.get("name"), title=title,
+                employment_type=cc.classify_any(
+                    jt.get("name") if isinstance(jt, dict) else "", title),
+                work_mode="Remote" if rem else "", remote=rem,
+                location=loc or ("Remote" if rem else ""),
+                city=city, state=st, country=ctry,
+                salary_min=num(j.get("min_compensation")),
+                salary_max=num(j.get("max_compensation")),
+                salary_currency=(j.get("compensation_currency") or "").upper()
+                if num(j.get("min_compensation")) else "",
+                salary_period={"annually": "Year", "hourly": "Hour",
+                               "monthly": "Month"}.get(per, "")
+                if num(j.get("min_compensation")) else "",
+                posted=cc.ymd(iso=(j.get("posted_at") or "")[:19]),
+                apply_url=apply_url or detail, job_id=jid, board="aijobs",
+                board_url="https://aijobs.com/jobs"))
+            n += 1
+        if fresh == 0:
+            print(f"    aijobs: page param stopped advancing at page={page}",
+                  flush=True)
+            break
+        page += 1
+    print(f"  aijobs: {n} rows / {len(seen)} ids over {page - 1} pages",
+          flush=True)
+    return n
+
+
+# --------------------------------------------------------------------------
+# sitemap + JSON-LD boards: an incremental page cache
+# --------------------------------------------------------------------------
+# aijobsmap and aiengineerjobs publish no listing API worth the name, but both
+# expose a job sitemap whose <lastmod> moves when a posting does, and every
+# job page carries a schema.org JobPosting block.  Re-fetching thousands of
+# detail pages a day would be the whole run, so parsed rows are cached by URL
+# and re-used while the sitemap's lastmod is unchanged.  The cache is pruned
+# to the URLs the sitemap currently lists, so a posting that leaves the
+# sitemap leaves the output.  A time budget stops NEW fetches (never the
+# re-emit), and the next run carries on from the cache.
+PAGE_CACHE = os.path.join(BASE, "nicheboards_page_cache.json")
+LD_JSON = re.compile(
+    r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', re.S)
+
+
+def sitemap_urls(h, url):
+    r = h.get(url, timeout=90)
+    if r.status_code != 200:
+        raise Fail(f"{url}: HTTP {r.status_code}")
+    try:
+        root = ET.fromstring(r.content)
+    except Exception as e:  # noqa: BLE001
+        raise Fail(f"{url}: sitemap not XML ({type(e).__name__})") from e
+    ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+    got = []
+    for u in root.findall(f"{ns}url"):
+        loc = (u.findtext(f"{ns}loc") or "").strip()
+        if loc:
+            got.append((loc, (u.findtext(f"{ns}lastmod") or "").strip()[:10]))
+    if not got:
+        raise Fail(f"{url}: sitemap lists 0 urls")
+    return got
+
+
+def ld_jobposting(text):
+    for m in LD_JSON.finditer(text):
+        try:
+            d = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        for x in (d if isinstance(d, list) else [d]):
+            if isinstance(x, dict) and x.get("@type") == "JobPosting":
+                return x
+    return None
+
+
+def _one(v):
+    return (v[0] if v else {}) if isinstance(v, list) else (v or {})
+
+
+def ld_date(v):
+    """datePosted is an ISO string on most pages, but aijobsmap publishes some
+    (its Jobgether-sourced rows) as bare EPOCH SECONDS — with a validThrough
+    of 1970, i.e. the same number misread as milliseconds upstream."""
+    if isinstance(v, (int, float)):
+        return cc.ymd(ts=v)
+    return cc.ymd(iso=str(v or "")[:10])
+
+
+def ld_row(jp, source, url, apply_url, job_id):
+    """cc.row() out of a schema.org JobPosting."""
+    org = _one(jp.get("hiringOrganization"))
+    addr = _one(_one(jp.get("jobLocation")).get("address"))
+    req = jp.get("applicantLocationRequirements")
+    req = [_one([x]).get("name", "") for x in (
+        req if isinstance(req, list) else [req] if req else [])]
+    rem = jp.get("jobLocationType") == "TELECOMMUTE"
+    city = addr.get("addressLocality") or ""
+    if city.lower() == "remote":
+        city = ""
+    st = addr.get("addressRegion") or ""
+    ctry = addr.get("addressCountry") or ""
+    if isinstance(ctry, dict):
+        ctry = ctry.get("name") or ""
+    if ctry in ("US", "USA"):
+        ctry = "United States"
+    if rem and req:
+        loc = "Remote (" + ", ".join(x for x in req if x) + ")"
+    else:
+        loc = ", ".join(x for x in (city, st, ctry) if x) or (
+            "Remote" if rem else "")
+    sal = _one(jp.get("baseSalary"))
+    val = _one(sal.get("value"))
+    et = jp.get("employmentType")
+    et = " ".join(et) if isinstance(et, list) else (et or "")
+    return cc.row(
+        source=source, source_type="niche_board",
+        company=org.get("name"), title=html.unescape(jp.get("title") or ""),
+        employment_type=cc.classify_any(et.replace("_", "-").lower(),
+                                        jp.get("title")),
+        work_mode="Remote" if rem else "", remote=rem, location=loc,
+        city=city, state=st, country=ctry,
+        salary_min=num(val.get("minValue")),
+        salary_max=num(val.get("maxValue")),
+        salary_currency=sal.get("currency") or "",
+        salary_period=(val.get("unitText") or "").title(),
+        posted=ld_date(jp.get("datePosted")),
+        apply_url=apply_url, job_id=job_id, board=source,
+        board_url=url.split("/jobs/")[0])
+
+
+def sitemap_board(h, out, source, urls, parse, budget):
+    """Emit one row per sitemap URL, fetching only new/changed pages.
+
+    Every page must be on the board's own host: `source` + ".com"."""
+    allc = cc.load_state(PAGE_CACHE)
+    cache = allc.get(source) or {}
+    keep = {}
+    n = fetched = errs = gone = 0
+    stopped = 0
+    t0 = time.time()
+    for loc, lastmod in urls:
+        c = cache.get(loc)
+        if c and c.get("lastmod") == lastmod:
+            keep[loc] = c
+        elif time.time() - t0 > budget:
+            stopped += 1
+            if c:                       # stale but better than nothing
+                keep[loc] = c
+            continue
+        else:
+            try:
+                r = cc.get_on_host(h.get, loc, source + ".com", tries=2, timeout=30)
+                if r is None:
+                    raise Fail(f"{loc}: off-host, not fetched")
+            except Fail:
+                errs += 1
+                if c:
+                    keep[loc] = c
+                continue
+            fetched += 1
+            if r.status_code != 200:
+                gone += 1
+                continue
+            try:
+                row = parse(r.text, loc)
+            except Exception as e:  # noqa: BLE001 — one odd page, not the board
+                errs += 1
+                print(f"    {source}: parse error on {loc}: "
+                      f"{type(e).__name__}: {e}"[:200], flush=True)
+                continue
+            keep[loc] = {"lastmod": lastmod, "row": row}
+            if fetched % 200 == 0:
+                allc[source] = {**cache, **keep}
+                cc.save_state(PAGE_CACHE, allc)
+        if keep.get(loc, {}).get("row"):
+            out.write(keep[loc]["row"])
+            n += 1
+    allc[source] = keep                 # pruned to the current sitemap
+    cc.save_state(PAGE_CACHE, allc)
+    print(f"  {source}: {n} rows / {len(urls)} sitemap urls; fetched "
+          f"{fetched}, {gone} gone, {errs} errors"
+          + (f", {stopped} deferred by the {budget}s budget" if stopped
+             else ""), flush=True)
+    if errs and not fetched:
+        raise Fail(f"{source}: every page fetch failed ({errs})")
+    return n
+
+
+# --------------------------------------------------------------------------
+# 11. aijobsmap.com
+# --------------------------------------------------------------------------
+# A LinkedIn/Indeed mirror for AI-titled jobs: the job id IS the Indeed jk
+# (or a LinkedIn id) and the outbound link goes to indeed.com / linkedin.com
+# or, sometimes, the employer's ATS.  run_all has no Indeed pipe, which is why
+# its rows were the most exclusive the web sweep saw (21 of 24 off-pipe).
+#   - /sitemap-jobs.xml lists only the newest ~2,000 urls, about TWO DAYS
+#     deep, so this source must run daily or postings are skipped for good.
+#   - datePosted is aijobsmap's FIRST-SEEN date, not the employer's, and it
+#     re-surfaces old reqs (LinkedIn ids from months back) as new.  date_basis
+#     files it as a network date.
+#   - ~88% of rows are onsite and most are outside the US; the corpus filters
+#     downstream as for every other board.
+AJM_OUT = re.compile(
+    r'href="(https?://(?![^"]*aijobsmap\.com)[^"]+)"[^>]*>\s*[^<]*[Aa]pply')
+
+
+def _ajm_parse(text, url):
+    jp = ld_jobposting(text)
+    if not jp:
+        return None
+    m = AJM_OUT.search(text)
+    apply_url = clean_url(html.unescape(m.group(1))) if m else url
+    ident = _one(jp.get("identifier")).get("value") or url.split("/")[-2]
+    return ld_row(jp, "aijobsmap", url, apply_url, str(ident))
+
+
+def do_aijobsmap(h, out):
+    urls = sitemap_urls(h, "https://aijobsmap.com/sitemap-jobs.xml")
+    return sitemap_board(h, out, "aijobsmap", urls, _ajm_parse,
+                         budget=float(os.environ.get("NICHE_AJM_SEC") or 1500))
+
+
+# --------------------------------------------------------------------------
+# 12. aiengineerjobs.com  (NicheHiring)
+# --------------------------------------------------------------------------
+# Listing pages past ?page=1 answer a 403 "Verifying your browser" check, so
+# the two job sitemaps (~6.3k urls, lastmod == datePosted) are the index.  The
+# apply button is a login-walled /jobs/<slug>/apply (robots-disallowed), so
+# apply_url stays the posting page and direct_apply resolves it later.  The
+# page's "Remote (Australia)" chips belong to the related-jobs rail — only the
+# JSON-LD is read.
+AEJ_MAPS = ("https://aiengineerjobs.com/sitemaps/jobs-0.xml",
+            "https://aiengineerjobs.com/sitemaps/jobs-1.xml")
+
+
+def _aej_parse(text, url):
+    jp = ld_jobposting(text)
+    if not jp:
+        return None
+    ident = _one(jp.get("identifier")).get("value") or url.rsplit("-", 1)[-1]
+    return ld_row(jp, "aiengineerjobs", url, url, str(ident))
+
+
+def do_aiengineerjobs(h, out):
+    days = int(os.environ.get("NICHE_AEJ_DAYS") or 60)
+    cut = datetime.fromtimestamp(time.time() - days * 86400,
+                                 tz=timezone.utc).strftime("%Y-%m-%d")
+    urls = []
+    for sm in AEJ_MAPS:
+        urls += [u for u in sitemap_urls(h, sm) if not u[1] or u[1] >= cut]
+    return sitemap_board(h, out, "aiengineerjobs", urls, _aej_parse,
+                         budget=float(os.environ.get("NICHE_AEJ_SEC") or 1500))
+
+
+# --------------------------------------------------------------------------
 def _rfc(s):
     """RFC-822 pubDate -> ISO, so cc.ymd can read it."""
     s = (s or "").strip()
@@ -940,6 +1275,24 @@ def _rfc(s):
     return ""
 
 
+# QUARANTINED, 2026-11-10: sources that fail on the upstream side every run.
+# They made this step exit 1 on every run for months, so a NEW failure among the
+# healthy sources was indistinguishable from the standing ones.  A quarantined
+# source is skipped, except on the weekly probe day (Monday UTC, or
+# NICHE_PROBE_QUARANTINE=1), when it runs without counting as a failure -- and
+# prints BACK UP if it works, so it can be released.
+QUARANTINE = {
+    "cryptojobslist": "Cloudflare 403 on every request since 2026-08-14",
+    "aijobsmap": "HTTP 525 (Cloudflare cannot reach its origin over SSL) "
+                 "since 2026-10-05",
+}
+
+
+def _probe_quarantine():
+    return (datetime.now(timezone.utc).weekday() == 0
+            or os.environ.get("NICHE_PROBE_QUARANTINE") == "1")
+
+
 SOURCES = {
     "cryptojobslist": do_cryptojobslist,
     "cryptocurrencyjobs": do_cryptocurrencyjobs,
@@ -950,6 +1303,9 @@ SOURCES = {
     "larajobs": do_larajobs,
     "elixirjobs": do_elixirjobs,
     "mindtheproduct": do_mindtheproduct,
+    "aijobs": do_aijobs,
+    "aijobsmap": do_aijobsmap,
+    "aiengineerjobs": do_aiengineerjobs,
 }
 
 
@@ -985,8 +1341,13 @@ def main():
     h = Http()
     out = cc.Writer(OUT)
     failed = []
+    probe = _probe_quarantine()
     for name, fn in SOURCES.items():
         if only and name not in only:
+            continue
+        if name in QUARANTINE and not probe and not only:
+            print(f"  {name}: quarantined ({QUARANTINE[name]}) -- next probe "
+                  f"Monday", flush=True)
             continue
         prev = st.get(name) or {}
         if resume and prev.get("status") == "ok" and prev.get("day") == TODAY:
@@ -1004,8 +1365,15 @@ def main():
             msg = f"{type(e).__name__}: {e}"[:300]
             st[name] = {"status": "error", "rows": 0, "day": TODAY,
                         "error": msg, "sec": round(time.time() - t0, 1)}
-            failed.append(name)
-            print(f"  {name}: ERROR {msg}", flush=True)
+            if name in QUARANTINE:
+                print(f"  {name}: still down (quarantined) -- {msg}", flush=True)
+            else:
+                failed.append(name)
+                print(f"  {name}: ERROR {msg}", flush=True)
+        else:
+            if name in QUARANTINE:
+                print(f"  !! {name}: BACK UP ({n} rows) -- remove it from "
+                      f"QUARANTINE", flush=True)
         cc.save_state(STATE, st)
     out.close()
     cache_save(force=True)

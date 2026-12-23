@@ -174,16 +174,35 @@ from urllib.parse import quote, unquote
 import requests
 
 import contract_common as cc
+import state_refresh
 import remote_us_classify as ruc
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TENANT_DIR = os.path.join(BASE, "tenants")
+# Tracked seed lists (tenants/ is gitignored and rewritten by ats_mine_tenants,
+# which merges these in as src="seed"); read directly when tenants/<fam>.csv
+# does not exist yet.
+SEED_DIR = os.path.join(BASE, "tenants_seed")
+TENANT_OUT = TENANT_DIR            # where persist_ids writes; beside --out on a smoke run
 OUT = os.path.join(cc.NORM_DIR, "atstail.jsonl")
 STATE = os.path.join(BASE, "atstail_fetch_state.json")
 LEDGER = os.path.join(BASE, "atstail_posted_ledger.json")
 
 FAMILIES = ["pinpoint", "keka", "join", "zohorecruit", "taleo", "wttj",
-            "paylocity"]
+            "paylocity", "clearcompany", "isolvedhire", "healthcaresource",
+            "adpmyjobs", "peopleclick"]
+
+# Families whose tenants are mined (tenants/<fam>.csv, pattern in
+# ats_mine_tenants) but which are NOT fetched, with the reason.  ukgready: the
+# secure*.saashr.com robots.txt is `User-agent: * / Disallow: /`, so the
+# listing route the scouts used is off limits to a polite client.
+OUT_OF_SCOPE = {
+    "ukgready": "robots.txt on secure*.saashr.com disallows every path for "
+                "generic agents (checked 2026-11-18); the unauthenticated "
+                "/ta/rest/ui/recruitment/companies/%7C<cid>/job-requisitions "
+                "route worked for the magap scouts (not re-probed here) "
+                "but is not fetched.  Revisit if robots changes.",
+}
 
 # Per-family request budget.  One flat worker pool serves all six, so without
 # this the fan-out lands on whichever host is slowest.  join and wttj are
@@ -198,14 +217,20 @@ RPS = {"pinpoint": 6.0, "keka": 6.0, "join": 2.0,
        # join.com and unlike the per-tenant subdomain families, so it gets a
        # join-shaped budget rather than a pinpoint-shaped one.  The discovery
        # sweep ran 3.0 clean with zero 429s.
-       "paylocity": 3.0}
+       "paylocity": 3.0,
+       # careers-api.clearcompany.com and pm.healthcaresource.com are single
+       # shared hosts (join-shaped budget); isolved is per-tenant subdomains.
+       "clearcompany": 3.0, "isolvedhire": 4.0, "healthcaresource": 2.0,
+       # my.adp.com and careers.peopleclick.com are single shared hosts.
+       "adpmyjobs": 3.0, "peopleclick": 3.0}
 
 # Max threads inside one family at once.  RPS bounds the average rate;
 # this bounds the BURST, which is what a Cloudflare-fronted per-IP limiter
 # actually reacts to (see the long note in ats_fetch.work()).
 CONCURRENCY = {"pinpoint": 12, "keka": 12, "join": 4,
                "zohorecruit": 8, "taleo": 8, "wttj": 6,
-               "paylocity": 4}
+               "paylocity": 4, "clearcompany": 4, "isolvedhire": 6,
+               "healthcaresource": 3, "adpmyjobs": 3, "peopleclick": 3}
 
 WORKERS = int(os.environ.get("ATSTAIL_WORKERS") or 48)
 BUDGET_MIN = int(os.environ.get("ATSTAIL_BUDGET_MIN") or 0)
@@ -254,7 +279,12 @@ _gate = {f: threading.Semaphore(CONCURRENCY[f]) for f in FAMILIES}
 
 class Transient(Exception):
     """A retryable failure.  Raised — never returned as an empty board — so
-    the tenant stays PENDING and a re-run retries it."""
+    the tenant stays PENDING and a re-run retries it.  `codes` lists every
+    attempt's outcome (HTTP status int, or the exception name) when req()
+    gave up, so a caller can tell "500 on every attempt" from "500 last"."""
+    def __init__(self, msg="", codes=()):
+        super().__init__(msg)
+        self.codes = list(codes)
 
 
 class Dead(Exception):
@@ -292,20 +322,24 @@ def slow_down(fam):
         _n429[fam] = _n429.get(fam, 0) + 1
 
 
-def req(fam, s, url, method="GET", dead_codes=(404, 410), **kw):
+def req(fam, s, url, method="GET", dead_codes=(404, 410), pass_codes=(),
+        **kw):
     """Throttled request -> requests.Response, or Dead / Transient.
 
-    dead_codes are the statuses this family uses to mean "board is gone".
+    pass_codes are returned to the caller as-is (no retry), for a caller that
+    knows how to recover (e.g. refresh a token).  dead_codes are the statuses this family uses to mean "board is gone".
     Everything unclassified is transient and gets retried; only 429/418 backs
     the family off.  403 is NOT in the default dead set and NOT treated as a
     rate limit here — none of these six platforms uses it for either.
     """
-    last = None
+    last, codes = None, []
     for attempt in range(TRIES):
         throttle(fam)
         try:
             r = s.request(method, url, timeout=TIMEOUT, **kw)
             if r.status_code == 200:
+                return r
+            if r.status_code in pass_codes:
                 return r
             if r.status_code in dead_codes:
                 raise Dead(f"HTTP {r.status_code} {url}")
@@ -314,10 +348,12 @@ def req(fam, s, url, method="GET", dead_codes=(404, 410), **kw):
                 last = f"HTTP {r.status_code}"
             else:
                 last = f"HTTP {r.status_code}"
+            codes.append(r.status_code)
         except requests.RequestException as e:
             last = type(e).__name__
+            codes.append(last)
         time.sleep(1.5 * (attempt + 1))
-    raise Transient(f"{url} failed after {TRIES} tries: {last}")
+    raise Transient(f"{url} failed after {TRIES} tries: {last}", codes)
 
 
 def rjson(r):
@@ -411,7 +447,7 @@ def f_pinpoint(s, tenant, _meta):
         loc = p.get("location") if isinstance(p.get("location"), dict) else {}
         city = loc.get("city") or ""
         state = loc.get("province") or ""
-        country = loc.get("name") or ""
+        country = loc.get("country") or loc.get("country_name") or ""
         locstr = ", ".join(x for x in (city, state, country) if x)
         real_posted = ""
         det = None
@@ -937,12 +973,48 @@ def _t_company(titles, tenant):
     return tenant.replace("-", " ").title()
 
 
+_hcs_live = {}                     # {"ok": True} once any healthcaresource tenant answers this run
+_dns_ok = {}                       # resolver health check cache {"t": time, "ok": bool}
+_DNS_CONTROL = ("example.com", "www.iana.org")
+_NXDOMAIN = {c for c in (getattr(socket, "EAI_NONAME", None),
+                         getattr(socket, "EAI_NODATA", None)) if c is not None}
+
+
+def _dns_works():
+    """True when the resolver answers for a name that certainly exists (cached
+    2 min).  macOS reports a dead network as EAI_NONAME, the same code as a
+    retired tenant, so NXDOMAIN alone is not proof of anything."""
+    now = time.time()
+    with _lock:
+        if _dns_ok and now - _dns_ok["t"] < 120:
+            return _dns_ok["ok"]
+    ok = False
+    for name in _DNS_CONTROL:
+        try:
+            socket.getaddrinfo(name, 443)
+            ok = True
+            break
+        except (socket.gaierror, OSError, UnicodeError):
+            continue
+    with _lock:
+        _dns_ok.update(t=now, ok=ok)
+    return ok
+
+
 def _resolves(host):
+    """False ONLY when DNS says the name does not exist (EAI_NONAME /
+    EAI_NODATA) while the resolver demonstrably works.  Any other failure --
+    EAI_AGAIN, EAI_FAIL, a dead network -- is not proof the tenant is gone: True,
+    and the request itself decides (a Transient keeps the tenant pending)."""
     try:
         socket.getaddrinfo(host, 443)
         return True
-    except socket.gaierror:
-        return False
+    except socket.gaierror as e:
+        if e.errno not in _NXDOMAIN:
+            return True
+        return not _dns_works()
+    except (OSError, UnicodeError):
+        return True
 
 
 def _t_date(v):
@@ -1263,9 +1335,497 @@ def f_paylocity(s, tenant, meta):
     return out
 
 
+# ===========================================================================
+# ClearCompany / isolved + ApplicantPro / HealthcareSource  (Plan 3, task 6)
+# ===========================================================================
+# Tenant platforms.  A tenant whose listing answers a bot wall (403/429/503, or
+# a 200 HTML challenge page where JSON was due) is a TRANSIENT failure for that
+# tenant -- never "0 jobs" and never dead -- so it stays pending for the next
+# run.  Country always comes from the payload; undated rows keep posted "".
+#
+# The id each tenant needs (ClearCompany site id, isolved domain id) is
+# resolved once from the tenant's own page and cached in the tenant CSV's
+# site_id / domain_id column (persist_ids, end of main).
+ID_COL = {"clearcompany": "site_id", "isolvedhire": "domain_id"}
+_ids = {"clearcompany": {}, "isolvedhire": {}, "healthcaresource": {}}
+_ids_new = {}
+_CC_SITE_RX = re.compile(r'data-site-id="([0-9a-fA-F-]{36})"')
+_ISO_DOM_RXS = (re.compile(r"domain_id\s*=\s*['\"](\d+)['\"]"),
+                re.compile(r'"domain_id"\s*:\s*"(\d+)"'),
+                re.compile(r"\bdomainId\s*:\s*(\d+)"))
+HCS_HOST = "https://pm.healthcaresource.com"
+
+
+def _no_wall(r, what):
+    """Transient when a 200 response is a bot-wall page rather than the
+    payload; otherwise the response, unchanged."""
+    if cc.is_challenge(r.status_code, r.text or ""):
+        raise Transient(f"{what}: bot-wall page, not a listing")
+    return r
+
+
+def _past(d):
+    """d, or "" when it lies in the future: a future date is a close / start date,
+    not a posting date (posted_for applies the same rule to the older families)."""
+    return "" if d and d > TODAY else d
+
+
+def _remember(fam, tenant, val):
+    with _lock:
+        _ids[fam][tenant] = val
+        _ids_new[(fam, tenant)] = val
+
+
+def _ld_geo(addrs):
+    """cc.jobposting_geo over [{"city","state","country"}, ...] address dicts."""
+    locs = [{"address": {"addressLocality": a.get("city") or "",
+                         "addressRegion": a.get("state") or "",
+                         "addressCountry": a.get("country") or ""}}
+            for a in addrs if isinstance(a, dict)]
+    return cc.jobposting_geo({"jobLocation": locs})
+
+
+def _period(v):
+    v = str(v or "").lower()
+    for k, out in (("year", "year"), ("annual", "year"), ("hour", "hour"),
+                   ("month", "month"), ("week", "week"), ("day", "day")):
+        if k in v:
+            return out
+    return ""
+
+
+def parse_clearcompany(payload, tenant):
+    res = payload.get("results") if isinstance(payload, dict) else None
+    out = []
+    for p in res if isinstance(res, list) else []:
+        if not isinstance(p, dict) or not p.get("positionTitle"):
+            continue
+        locs = [x for x in (p.get("locations") or []) if isinstance(x, dict)]
+        g = _ld_geo([{"city": x.get("city"), "state": x.get("subdivision"),
+                      "country": x.get("country")} for x in locs])
+        remote = any(x.get("isRemote") for x in locs)
+        jid = str(p.get("id") or "")
+        url = p.get("applyLink") or (
+            f"https://{tenant}.clearcompany.com/careers/jobs/{jid}/apply"
+            if jid and "." not in tenant else "")
+        r = cc.safe_row(cc.row(
+            source="clearcompany", source_type="ats",
+            company=p.get("brandName") or tenant.split(".")[0].title(),
+            title=p["positionTitle"].strip(),
+            employment_type=cc.classify_any("", p["positionTitle"]),
+            work_mode="Remote" if remote else "",
+            location=p.get("location") or g["location"],
+            city=g["city"], state=g["state"], country=g["country"],
+            remote=remote,
+            salary_min=_num(p.get("salaryRangeLow")),
+            salary_max=_num(p.get("salaryRangeHigh")),
+            salary_period=_period(p.get("salaryType")),
+            posted=_past(cc.ymd(iso=p.get("postedDate") or p.get("openDate"))),
+            apply_url=url, job_id=jid, board=tenant,
+            board_url=(f"https://apply.clearcompany.com/{tenant}"
+                       if "." not in tenant else
+                       f"https://{tenant}/employment/job-openings.php")))
+        if r:
+            out.append(r)
+    return out
+
+
+def f_clearcompany(s, tenant, meta):
+    sid = _ids["clearcompany"].get(tenant) or (meta or {}).get("site_id") or ""
+    if not sid:
+        host = "." in tenant
+        if host and not _resolves(tenant):
+            raise Dead(f"clearcompany: {tenant} does not resolve")
+        url = (f"https://{tenant}/employment/job-openings.php" if host
+               else f"https://apply.clearcompany.com/{quote(tenant)}")
+        r = _no_wall(req("clearcompany", s, url), f"clearcompany {tenant}")
+        m = _CC_SITE_RX.search(r.text or "")
+        if not m:
+            # Alive but not the ClearCompany widget (an un-migrated legacy
+            # HRM Direct board, or a slug that now serves a marketing page).
+            raise Unsupported(f"{url} carries no ClearCompany site id")
+        sid = m.group(1)
+        _remember("clearcompany", tenant, sid)
+    r = req("clearcompany", s,
+            f"https://careers-api.clearcompany.com/v1/{sid}")
+    d = rjson(_no_wall(r, f"clearcompany {tenant}"))
+    if not isinstance(d, dict) or not isinstance(d.get("results"), list):
+        raise Transient(f"clearcompany {tenant}: unexpected payload shape")
+    n = d.get("totalCount")
+    if isinstance(n, int) and n > len(d["results"]):
+        print(f"  note clearcompany:{tenant} totalCount {n} > page "
+              f"{len(d['results'])} (first page only)", flush=True)
+    return parse_clearcompany(d, tenant)
+
+
+def _iso_date(v):
+    v = (v or "").strip()
+    for fmt in ("%b %d, %Y", "%B %d, %Y", "%Y-%m-%d"):
+        try:
+            return time.strftime("%Y-%m-%d", time.strptime(v, fmt))
+        except ValueError:
+            continue
+    return ""
+
+
+def parse_isolvedhire(payload, tenant, company=""):
+    data = payload.get("data") if isinstance(payload, dict) else None
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    host = tenant if "." in tenant else f"{tenant}.isolvedhire.com"
+    sub = host.split(".")[0]
+    out = []
+    for p in jobs if isinstance(jobs, list) else []:
+        if not isinstance(p, dict) or not p.get("title"):
+            continue
+        jid = str(p.get("id") or "")
+        wt = str(p.get("workplaceType") or "").lower()
+        g = _ld_geo([{"city": p.get("city"), "state": p.get("abbreviation"),
+                      "country": p.get("iso3")}])
+        lo, hi = _num(p.get("minSalary")), _num(p.get("maxSalary"))
+        r = cc.safe_row(cc.row(
+            source="isolvedhire", source_type="ats",
+            company=company or sub.replace("-", " ").title(),
+            title=p["title"].strip(),
+            employment_type=cc.classify_any(p.get("employmentType"),
+                                            p["title"]),
+            work_mode={"remote": "Remote", "hybrid": "Hybrid",
+                       "onsite": "On-site", "on-site": "On-site"}.get(wt, ""),
+            location=g["location"], city=g["city"], state=g["state"],
+            country=g["country"], remote=(wt == "remote"),
+            salary_min=lo, salary_max=hi,
+            salary_period=_period(p.get("payTypeFrame")),
+            posted=_past(_iso_date(p.get("startDateRef"))),
+            apply_url=p.get("jobUrl") or (f"https://{host}/jobs/{jid}"
+                                          if jid else ""),
+            job_id=jid, board=tenant, board_url=f"https://{host}/jobs/"))
+        if r:
+            out.append(r)
+    return out
+
+
+def f_isolvedhire(s, tenant, meta):
+    host = tenant if "." in tenant else f"{tenant}.isolvedhire.com"
+    did = _ids["isolvedhire"].get(tenant) or (meta or {}).get("domain_id") or ""
+    if not did:
+        if not _resolves(host):
+            raise Dead(f"isolvedhire: {host} does not resolve")
+        r = _no_wall(req("isolvedhire", s, f"https://{host}/jobs/"),
+                     f"isolvedhire {tenant}")
+        for rx in _ISO_DOM_RXS:
+            m = rx.search(r.text or "")
+            if m:
+                did = m.group(1)
+                break
+        if not did:
+            raise Unsupported(f"https://{host}/jobs/ carries no domain id")
+        _remember("isolvedhire", tenant, did)
+    r = req("isolvedhire", s, f"https://{host}/core/jobs/{did}",
+            params={"getParams": '{"isInternal":0}'})
+    d = rjson(_no_wall(r, f"isolvedhire {tenant}"))
+    if not isinstance(d, dict) or not isinstance(d.get("data"), dict):
+        raise Transient(f"isolvedhire {tenant}: unexpected payload shape")
+    return parse_isolvedhire(d, tenant, (meta or {}).get("company") or "")
+
+
+_HCS_BODY = {"query": {"bool": {"filter": {"term": {"userArea.active": True}}}}}
+
+
+def parse_healthcaresource(payload, tenant):
+    hits = ((payload or {}).get("hits") or {}).get("hits") \
+        if isinstance(payload, dict) else None
+    out = []
+    for h in hits if isinstance(hits, list) else []:
+        p = h.get("_source") if isinstance(h, dict) else None
+        if not isinstance(p, dict):
+            continue
+        ua = p.get("userArea") if isinstance(p.get("userArea"), dict) else {}
+        if ua.get("isInternalOnly") or ua.get("isHiddenOnCareerSite"):
+            continue
+        title = (p.get("title") or p.get("name") or "").strip()
+        jid = str(ua.get("jobPostingID") or str(h.get("_id") or "")
+                  .split("_")[-1])
+        if not title or not jid:
+            continue
+        a = ((p.get("jobLocation") or {}).get("address") or {})
+        g = _ld_geo([{"city": (a.get("addressLocality") or "").strip(),
+                      "state": (a.get("addressRegion") or "").strip(),
+                      "country": a.get("addressCountry") or ""}])
+        org = p.get("hiringOrganization")
+        company = (org.get("name") or "").strip() if isinstance(org, dict) \
+            else ""
+        r = cc.safe_row(cc.row(
+            source="healthcaresource", source_type="ats",
+            company=company or tenant,
+            title=title,
+            employment_type=cc.classify_any(p.get("employmentType"), title),
+            location=g["location"], city=g["city"], state=g["state"],
+            country=g["country"],
+            posted=_past(cc.ymd(iso=p.get("datePosted"))),
+            apply_url=f"{HCS_HOST}/cs/{tenant}#/job/{jid}",
+            job_id=jid, board=tenant, board_url=f"{HCS_HOST}/cs/{tenant}/"))
+        if r:
+            out.append(r)
+    return out
+
+
+def f_healthcaresource(s, tenant, _meta):
+    url = f"{HCS_HOST}/JobseekerSearchAPI/{quote(tenant)}/api/Search"
+    try:
+        r = req("healthcaresource", s, url, method="POST",
+                params={"size": 1000}, json=_HCS_BODY,
+                allow_redirects=False)
+    except Transient as e:
+        # An unknown client code answers HTTP 500 on every attempt (measured:
+        # 50 of 50 guessed slugs).  500 on EVERY attempt is the retired/invalid
+        # signal -- but only while another HCS tenant has answered this run, or
+        # a platform-wide 500 outage would mark every tenant dead for good.
+        # Anything mixed (429, 503, timeouts) stays transient.
+        if (len(e.codes) == TRIES and all(c == 500 for c in e.codes)
+                and _hcs_live.get("ok")):
+            raise Dead(f"healthcaresource: {tenant} invalid client (HTTP 500)")
+        raise
+    d = rjson(_no_wall(r, f"healthcaresource {tenant}"))
+    if not isinstance(d, dict) or not isinstance(d.get("hits"), dict):
+        raise Transient(f"healthcaresource {tenant}: unexpected payload shape")
+    _hcs_live["ok"] = True
+    tot = (d["hits"].get("total") or {}).get("value")
+    if isinstance(tot, int) and tot > len(d["hits"].get("hits") or []):
+        print(f"  note healthcaresource:{tenant} total {tot} > page "
+              f"(size=1000 cap)", flush=True)
+    return parse_healthcaresource(d, tenant)
+
+
+def persist_ids():
+    """Write newly resolved site/domain ids back into tenants/<fam>.csv, so the
+    next run skips the resolver request.  Best effort: a failure here costs
+    one extra request per tenant, never a row."""
+    by = {}
+    for (fam, tenant), val in _ids_new.items():
+        by.setdefault(fam, {})[tenant] = val
+    for fam, got in by.items():
+        col = ID_COL[fam]
+        path = os.path.join(TENANT_OUT, f"{fam}.csv")
+        src = path if os.path.exists(path) else os.path.join(TENANT_DIR, f"{fam}.csv")
+        if not os.path.exists(src):
+            src = os.path.join(SEED_DIR, f"{fam}.csv")
+        try:
+            os.makedirs(TENANT_OUT, exist_ok=True)
+            with open(src, newline="", encoding="utf-8") as f:
+                rd = csv.DictReader(f)
+                head = list(rd.fieldnames or [])
+                rows = list(rd)
+            if col not in head:
+                head.append(col)
+            for r in rows:
+                if r.get("tenant", "").strip() in got:
+                    r[col] = got[r["tenant"].strip()]
+            tmp = path + ".tmp"
+            with open(tmp, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=head, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(rows)
+            os.replace(tmp, path)
+        except OSError as e:
+            print(f"  WARNING: could not cache {col} for {fam}: {e}",
+                  flush=True)
+
+
+# ===========================================================================
+# ADP MyJobs / PeopleClick  (Plan 3, task 7)
+# ===========================================================================
+# UKG Ready (secure*.saashr.com) is mined but NOT fetched: see OUT_OF_SCOPE.
+ADP_SITE = "https://myjobs.adp.com/public/staffing/v1/career-site/"
+ADP_LIST = ("https://my.adp.com/myadp_prefix/mycareer/public/staffing/v1/"
+            "job-requisitions/apply-custom-filters")
+PC_BASE = "https://careers.peopleclick.com/careerscp"
+
+
+def parse_adpmyjobs(payload, tenant, company=""):
+    jr = payload.get("jobRequisitions") if isinstance(payload, dict) else None
+    out = []
+    for p in jr if isinstance(jr, list) else []:
+        if not isinstance(p, dict) or not p.get("jobTitle"):
+            continue
+        locs = [x for x in (p.get("requisitionLocations") or [])
+                if isinstance(x, dict)]
+        addrs, remote = [], False
+        for x in locs:
+            a = x.get("address") if isinstance(x.get("address"), dict) else {}
+            sub = a.get("countrySubdivisionLevel1") or {}
+            co = a.get("country") or {}
+            city = str(a.get("cityName") or "").strip()
+            nm = x.get("nameCode") if isinstance(x.get("nameCode"), dict) \
+                else {}
+            if "remote" in (city + " " + str(nm.get("longName") or "")).lower():
+                remote = True
+            addrs.append({"city": city,
+                          "state": sub.get("codeValue") or "",
+                          "country": co.get("longName") or co.get("codeValue")
+                          or ""})
+        g = _ld_geo(addrs)
+        jid = str(p.get("reqId") or "")
+        r = cc.safe_row(cc.row(
+            source="adpmyjobs", source_type="ats",
+            company=company or tenant.replace("-", " ").title(),
+            title=p["jobTitle"].strip(),
+            employment_type=cc.classify_any("", p["jobTitle"]),
+            work_mode="Remote" if remote else "",
+            location=g["location"], city=g["city"], state=g["state"],
+            country=g["country"], remote=remote,
+            posted="",
+            apply_url=(f"https://myjobs.adp.com/{tenant}/cx/job-details"
+                       f"?reqId={jid}" if jid else ""),
+            job_id=jid, board=tenant,
+            board_url=f"https://myjobs.adp.com/{tenant}/cx/job-listing"))
+        if r:
+            out.append(r)
+    return out
+
+
+def f_adpmyjobs(s, tenant, meta):
+    def get_token():
+        r = _no_wall(req("adpmyjobs", s, ADP_SITE + quote(tenant)),
+                     f"adpmyjobs {tenant}")
+        site = rjson(r)
+        tok = site.get("myJobsToken") if isinstance(site, dict) else None
+        if not tok:
+            raise Transient(f"adpmyjobs {tenant}: career-site payload has no "
+                            "myJobsToken")
+        return tok
+
+    tok = get_token()
+    company = (meta or {}).get("company") or ""
+    out, skip, refreshed = [], 0, False
+    for _ in range(100):
+        # GET only: the POST form of this route answers 403 "Missing
+        # Authentication Token".  A 401/403 on the GET mid-walk is an expired
+        # token: re-fetch it once and retry the same page; a second one is a
+        # wall (Transient), never an empty board.
+        r = req("adpmyjobs", s, ADP_LIST,
+                params={"$top": 100, "$skip": skip},
+                headers={"myjobstoken": tok}, pass_codes=(401, 403))
+        if r.status_code in (401, 403):
+            if refreshed:
+                raise Transient(f"adpmyjobs {tenant}: HTTP {r.status_code} "
+                                "again after a token refresh")
+            refreshed = True
+            tok = get_token()
+            continue
+        d = rjson(_no_wall(r, f"adpmyjobs {tenant}"))
+        page = d.get("jobRequisitions") if isinstance(d, dict) else None
+        if not isinstance(page, list):
+            raise Transient(f"adpmyjobs {tenant}: unexpected payload shape")
+        out += parse_adpmyjobs(d, tenant, company)
+        if len(page) < 100:
+            break
+        skip += 100
+    else:
+        print(f"  note adpmyjobs:{tenant} stopped at 100 pages", flush=True)
+    return out
+
+
+def _money(v):
+    try:
+        return float(re.sub(r"[^0-9.]", "", str(v or "")) or 0) or None
+    except ValueError:
+        return None
+
+
+def parse_peopleclick(payload, tenant, company=""):
+    jl = payload.get("jobList") if isinstance(payload, dict) else None
+    out = []
+    for j in jl if isinstance(jl, list) else []:
+        a = j.get("attributes") if isinstance(j, dict) else None
+        if not isinstance(a, dict):
+            continue
+        title = str(a.get("JPM_TITLE") or a.get("FLD_JP_POSTING_TITLE")
+                    or "").strip()
+        jid = str(j.get("jobPostId") or "")
+        if not title or not jid:
+            continue
+        lo = _money(a.get("JPM_SALARYLOW")) or _money(
+            a.get("FLD_JPM_HIRING_RANGE_MIN"))
+        hi = _money(a.get("JPM_SALARYHIGH")) or _money(
+            a.get("FLD_JPM_HIRING_RANGE_MAX"))
+        dur = str(a.get("JPM_DURATION") or "")
+        loc = str(a.get("JPM_LOCATION") or "").strip()
+        city, _, st = (x.strip() for x in loc.partition(","))
+        # The only country signal in a posting is its currency line
+        # ("United States of America, US Dollar"); none, no country.
+        cur = str(a.get("JPM_SALARYTYPE") or "")
+        country = "United States" if cur.startswith("United States") else ""
+        low = dur.lower()
+        mode = "Remote" if "remote" in low else "Hybrid" if "hybrid" in low \
+            else ""
+        r = cc.safe_row(cc.row(
+            source="peopleclick", source_type="ats",
+            company=company or tenant.replace("_", " ").title(),
+            title=title,
+            employment_type=cc.classify_any(re.sub(r"\(.*?\)", "", dur),
+                                            title),
+            work_mode=mode, location=loc, city=city, state=st,
+            country=country, remote=(mode == "Remote"),
+            salary_min=lo, salary_max=hi,
+            salary_period=("" if not (lo or hi) else
+                           "hour" if max(lo or 0, hi or 0) < 1000 else "year"),
+            posted=_past(_iso_date(a.get("JP_POSTEDON")
+                                   or a.get("JPM_RECRUITSTARTDATE"))),
+            apply_url=(f"{PC_BASE}/{tenant}/external/en-us/gateway/"
+                       f"viewFromLink.html?jobPostId={jid}&localeCode=en-us"),
+            job_id=jid, board=tenant,
+            board_url=f"{PC_BASE}/{tenant}/external/"))
+        if r:
+            out.append(r)
+    return out
+
+
+def f_peopleclick(s, tenant, meta):
+    base = f"{PC_BASE}/{quote(tenant)}/external"
+
+    def session_cookie():
+        # An unknown client is a 404 here (Dead).  Following the redirect to
+        # search.html leaves the JSESSIONID the JSON route insists on.
+        _no_wall(req("peopleclick", s, base + "/results/searchResult.html"),
+                 f"peopleclick {tenant}")
+
+    session_cookie()
+    company = (meta or {}).get("company") or ""
+    out, page, total, relogin = [], 1, None, False
+    while page <= 200:
+        r = req("peopleclick", s, f"{PC_BASE}/api/{quote(tenant)}/external/"
+                "site/getJobs",
+                params={"sortBy": "", "isAscending": "false", "page": page})
+        d = rjson(_no_wall(r, f"peopleclick {tenant}"))
+        if isinstance(d, dict) and d.get("status") == "fail":
+            # "Session Timeout" is the cookie lapsing, not an empty board.
+            if relogin:
+                raise Transient(f"peopleclick {tenant}: "
+                                f"{d.get('errorMsg') or 'fail'}")
+            relogin = True
+            session_cookie()
+            continue
+        jl = d.get("jobList") if isinstance(d, dict) else None
+        if not isinstance(jl, list):
+            raise Transient(f"peopleclick {tenant}: unexpected payload shape")
+        if total is None:
+            total = d.get("totalHits") if isinstance(
+                d.get("totalHits"), int) else None
+        out += parse_peopleclick(d, tenant, company)
+        per = d.get("hitsPerPage") if isinstance(d.get("hitsPerPage"), int) \
+            else 50
+        got = (page - 1) * per + len(jl)
+        if not jl or len(jl) < per or (total is not None and got >= total):
+            break
+        page += 1
+    return out
+
+
 FETCH = {"pinpoint": f_pinpoint, "keka": f_keka, "join": f_join,
          "zohorecruit": f_zohorecruit, "taleo": f_taleo, "wttj": f_wttj,
-         "paylocity": f_paylocity}
+         "paylocity": f_paylocity, "clearcompany": f_clearcompany,
+         "isolvedhire": f_isolvedhire,
+         "healthcaresource": f_healthcaresource,
+         "adpmyjobs": f_adpmyjobs, "peopleclick": f_peopleclick}
 
 
 # ===========================================================================
@@ -1276,10 +1836,16 @@ def emit(rows):
             _counts[r["source"]] = _counts.get(r["source"], 0) + 1
 
 
+def _settled_state(key):
+    st = _state.get(key)
+    return st in ("done", "unsupported") or state_refresh.settled_dead(st, key=key)
+
+
 def work(fam, tenant, meta):
     key = f"{fam}:{tenant}"
     with _lock:
-        if _state.get(key) in ("done", "dead", "unsupported"):
+        st = _state.get(key)
+        if st in ("done", "unsupported") or state_refresh.settled_dead(st, key=key):
             return
     with _gate[fam]:
         s = cc.session()
@@ -1292,7 +1858,7 @@ def work(fam, tenant, meta):
                 _live[fam] = _live.get(fam, 0) + 1
         except Dead as e:
             with _lock:
-                _state[key] = "dead"
+                _state[key] = state_refresh.dead_mark("gone", state_refresh.now_iso())
                 _dead[fam] = _dead.get(fam, 0) + 1
                 print(f"  dead {fam}:{tenant} — {e}", flush=True)
         except Unsupported as e:
@@ -1314,8 +1880,13 @@ def work(fam, tenant, meta):
 def load_tenants(fam):
     path = os.path.join(TENANT_DIR, f"{fam}.csv")
     if not os.path.exists(path):
-        print(f"  WARNING: {path} missing — {fam} skipped", flush=True)
-        return []
+        seed = os.path.join(SEED_DIR, f"{fam}.csv")
+        if not os.path.exists(seed):
+            print(f"  WARNING: {path} missing — {fam} skipped", flush=True)
+            return []
+        print(f"  {fam}: {path} not mined yet — reading the seed {seed}",
+              flush=True)
+        path = seed
     with open(path, newline="", encoding="utf-8") as f:
         return [r for r in csv.DictReader(f) if (r.get("tenant") or "").strip()]
 
@@ -1358,10 +1929,35 @@ def refresh_families(fams):
           f"from the other families", flush=True)
 
 
+def set_out(path):
+    """Point this run at an alternate JSONL AND at a state / ledger pair and a
+    tenant-id cache dir beside it, so a smoke run can never mark real tenants
+    done or rewrite tenants/*.csv."""
+    global OUT, STATE, LEDGER, TENANT_OUT, _state, _ledger
+    OUT = path
+    os.makedirs(os.path.dirname(os.path.abspath(OUT)), exist_ok=True)
+    STATE, LEDGER = OUT + ".state.json", OUT + ".ledger.json"
+    TENANT_OUT = OUT + ".tenants"
+    _state, _ledger = cc.load_state(STATE), cc.load_state(LEDGER)
+
+
 def main():
     global _writer
-    only = [x for x in (os.environ.get("ATSTAIL_ONLY") or "").split(",") if x]
+    import argparse
+    ap = argparse.ArgumentParser(description="atstail tenant-ATS fetcher")
+    ap.add_argument("--only", help="comma list of families (else ATSTAIL_ONLY)")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="first N pending tenants per family (smoke runs)")
+    ap.add_argument("--out", help="JSONL to append to (default %s)" % OUT)
+    args = ap.parse_args()
+    if args.out:
+        set_out(args.out)
+    only = [x for x in (args.only or os.environ.get("ATSTAIL_ONLY")
+                        or "").split(",") if x]
     fams = [f for f in FAMILIES if not only or f in only]
+    for f in OUT_OF_SCOPE:
+        if f in only:
+            print(f"  {f}: not fetched -- {OUT_OF_SCOPE[f]}", flush=True)
     again = [x for x in (os.environ.get("ATSTAIL_REFRESH") or "").split(",")
              if x in FAMILIES]
     if again:
@@ -1370,8 +1966,9 @@ def main():
     for fam in fams:
         rows = load_tenants(fam)
         pend = [r for r in rows
-                if _state.get(f"{fam}:{r['tenant'].strip()}")
-                not in ("done", "dead", "unsupported")]
+                if not _settled_state(f"{fam}:{r['tenant'].strip()}")]
+        if args.limit:
+            pend = pend[:args.limit]
         print(f"  {fam}: {len(rows)} tenants, {len(pend)} pending", flush=True)
         for r in pend:
             jobs.append((fam, r["tenant"].strip(), r))
@@ -1404,6 +2001,7 @@ def main():
                 break
     cc.save_state(STATE, _state)
     cc.save_state(LEDGER, _ledger)
+    persist_ids()
     _writer.close()
     if _n429:
         print(f"  rate-limit backoffs: {_n429}", flush=True)

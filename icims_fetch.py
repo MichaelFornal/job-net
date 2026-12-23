@@ -153,6 +153,8 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 
 import contract_common as cc
+from sitemap_jobs_fetch import canon_url
+import state_refresh
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 # ICIMS_PFX=smoke_ sends the output, state and ledger to a throwaway set of
@@ -295,6 +297,13 @@ _counts = {"rows": 0, "live": 0, "dead": 0, "migrated": 0, "empty": 0,
            "transient": 0}
 
 
+class CsxGone(Exception):
+    """A Career Site origin whose /api/jobs answers 404 on page 1: the career
+    site is retired, not flaky.  Recorded dead (re-probed after DEAD_TTL_DAYS)
+    instead of pending -- Atlassian x4, wendys-careers.com and
+    allcareers-frankrimerman were retried every run for months (2026-11-10)."""
+
+
 class Transient(Exception):
     """A retryable failure.  Raised (never returned as an empty result) so a
     tenant that was merely unreachable stays PENDING instead of being recorded
@@ -338,8 +347,13 @@ def get(s, bucket, url, accept="text/html"):
     for attempt in range(TRIES):
         throttle(bucket)
         try:
-            r = s.get(url, timeout=TIMEOUT,
-                      headers={"Accept": accept}, allow_redirects=True)
+            if bucket == "csx":             # an employer's own domain: every hop public
+                r = cc.get_public(s.get, url, timeout=TIMEOUT, headers={"Accept": accept})
+                if r is None:
+                    raise Transient("%s: not a public web address" % url)
+            else:
+                r = s.get(url, timeout=TIMEOUT,
+                          headers={"Accept": accept}, allow_redirects=True)
             if r.status_code == 200:
                 return 200, (r.text or "")
             if r.status_code in (404, 410):
@@ -365,6 +379,75 @@ def session():
     s.headers.update({"User-Agent": UA,
                       "Accept-Language": "en-US,en;q=0.9"})
     return s
+
+
+# ---- outage preflight --------------------------------------------------------
+# Added 2026-12-20.  From 12-18 every *.icims.com host answered HTTP 504 from
+# CloudFront ("We can't connect to the server for this app"), and so did the
+# Career Site API and status.icims.com -- re-verified 12-20 from two networks.
+# get() retries each request 5x with sleeps, so the 12-18 run spent 38 min
+# (2,286 s) driving 833 tenants into PENDING for 0 rows.  Now a few probes go
+# out first, in parallel and without retries; when EVERY one is a 5xx or no
+# answer at all, the run exits 1 in seconds with nothing written (the same
+# shape as jobgether_fetch.walled(), 2026-12-18).  Any other answer -- 200, a
+# 404 for a dead tenant, the WAF's 403 -- means the edge is up, and the run
+# goes ahead with get()'s usual retries.
+#
+# The verdict rests on the PORTAL probes alone (fixed 2026-12-20, first live
+# run): the career-site probe picked jobs.aon.com, Aon's own host, which
+# answered while every *.icims.com portal refused the connection, and that one
+# answer sent 835 tenants into 39 min of retries for 0 rows.  Pass 2 reaches a
+# career site only through a portal's redirect in pass 1, so a live career
+# site with dead portals yields nothing.  The career-site probe still goes out
+# and is reported, for the log.
+PROBE_TENANTS = 3
+PROBE_TIMEOUT = float(os.environ.get("ICIMS_PROBE_TIMEOUT") or 15)
+# careers.rollins.com timed out on 12-20 with the rest; any Career Site works.
+CSX_PROBE_DEFAULT = "https://careers.rollins.com"
+
+
+def probe_urls(tenants, state):
+    """The first PROBE_TENANTS seed tenants' portal pages (the seed is ranked
+    by corpus rows, so these are long-lived boards) plus page 1 of the Career
+    Site API that most migrated tenants in `state` point at."""
+    urls = [page_url(t, 0) for t in tenants[:PROBE_TENANTS]]
+    sites = {}
+    for v in (state or {}).values():
+        o = (v or {}).get("csx") if (v or {}).get("status") == "migrated" \
+            else None
+        o = csx_origin(o) if o else ""      # state may predate the check
+        if o:
+            sites[o] = sites.get(o, 0) + 1
+    site = max(sorted(sites), key=sites.get) if sites else CSX_PROBE_DEFAULT
+    return urls + [site + "/api/jobs?page=1&limit=1"]
+
+
+def _probe(url):
+    """'' when `url` got an answer from a live edge, else why not."""
+    s = session()
+    try:
+        if urlsplit(url).hostname.endswith(".icims.com"):
+            r = s.get(url, timeout=PROBE_TIMEOUT, allow_redirects=True)
+        else:                              # an employer's own domain, off the state file
+            r = cc.get_public(s.get, url, timeout=PROBE_TIMEOUT)
+            if r is None:
+                return "not a public address"
+        return "HTTP %d" % r.status_code if r.status_code >= 500 else ""
+    except requests.RequestException as e:
+        return type(e).__name__
+    finally:
+        s.close()
+
+
+def outage(tenants, state):
+    """-> (True when every PORTAL probe failed with a 5xx or no answer,
+    [why...] for every probe, the career site's included)."""
+    urls = probe_urls(tenants, state)
+    with cf.ThreadPoolExecutor(max_workers=len(urls)) as ex:
+        whys = list(ex.map(_probe, urls))
+    portal = whys[:min(PROBE_TENANTS, len(tenants))]
+    return (bool(portal) and all(portal),
+            ["%s -> %s" % (u, w or "answered") for u, w in zip(urls, whys)])
 
 
 # ---- text helpers ----------------------------------------------------------
@@ -801,10 +884,14 @@ def fetch_tenant(tenant):
 
 # ---- CSX (retired portals) -------------------------------------------------
 def csx_origin(url):
-    sp = urlsplit(url)
-    if not sp.netloc:
+    """scheme://host of a migrated portal's new site, or "" when it is not a
+    plain public web origin.  The URL is text off a third-party page, and it is
+    fetched on every later run."""
+    u = canon_url(url if "://" in url else "https://" + url.lstrip("/"))
+    sp = urlsplit(u) if u else None
+    if not sp or "." not in sp.hostname or re.fullmatch(r"[\d.]+", sp.hostname):
         return ""
-    return "%s://%s" % (sp.scheme or "https", sp.netloc)
+    return "%s://%s" % (sp.scheme, sp.hostname)
 
 
 def tenant_of(apply_url):
@@ -825,6 +912,8 @@ def fetch_csx(origin):
             st, body = get(s, "csx",
                            "%s/api/jobs?page=%d&limit=100" % (origin, pg),
                            accept="application/json")
+            if st == 404 and pg == 1:
+                raise CsxGone("%s: /api/jobs page 1 -> 404" % origin)
             if st != 200 or not body:
                 raise Transient("%s: page %d -> %s" % (origin, pg, st))
             try:
@@ -952,6 +1041,17 @@ def run_tenant(tenant):
     return (kind, n)
 
 
+DEAD_TTL_DAYS = float(os.environ.get("ICIMS_DEAD_TTL_DAYS") or 30)
+
+
+def _dead_expired(v):
+    """Re-probe a dead tenant once its mark is DEAD_TTL_DAYS old."""
+    if v.get("status") != "dead" or not DEAD_TTL_DAYS:
+        return False
+    # one shelf-life implementation (state_refresh.looks_dead); this family's own TTL
+    return not state_refresh.looks_dead(v, ttl_days=DEAD_TTL_DAYS)
+
+
 def main():
     global _writer, _state, _ledger
     _state = cc.load_state(STATE)
@@ -959,7 +1059,7 @@ def main():
     tenants = load_tenants()
     todo = [t for t in tenants
             if (_state.get(t) or {}).get("status") not in
-            ("done", "dead", "migrated")]
+            ("done", "dead", "migrated") or _dead_expired(_state.get(t) or {})]
     settled = len(tenants) - len(todo)
     if LIMIT and len(todo) > LIMIT:
         step = max(1, len(todo) // LIMIT)
@@ -971,6 +1071,16 @@ def main():
     if not todo:
         print("nothing to do", flush=True)
         return
+    down, why = outage(tenants, _state)
+    if down:
+        print("icims_fetch: ABORT -- every probe failed (5xx / no answer): "
+              "iCIMS looks down platform-wide.  0 rows; icims.jsonl, the "
+              "state and the posted ledger are left as they are.", flush=True)
+        for w in why:
+            print("  probe %s" % w, flush=True)
+        print("\nDONE icims: 0 rows written this run (iCIMS outage)",
+              flush=True)
+        return 1
     _writer = cc.Writer(OUT)
     random.shuffle(todo)
     deadline = time.time() + BUDGET_MIN * 60 if BUDGET_MIN else None
@@ -1017,6 +1127,14 @@ def main():
                 o = futs[fut]
                 try:
                     rows = fut.result()
+                except CsxGone as e:
+                    with _lock:
+                        for t in origins[o]:
+                            _state[t] = {"status": "dead", "why": "csx-404",
+                                         "csx": o, "at": TODAY}
+                        _counts["dead"] += len(origins[o])
+                    print("    %s -> retired (%s)" % (o, e), flush=True)
+                    continue
                 except Exception as e:            # noqa: BLE001
                     # Leave those tenants PENDING: the portal is gone but the
                     # API failing is transient, not proof of anything.
@@ -1071,4 +1189,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -23,13 +23,21 @@ contract_norm/<source>.jsonl:
   posted          YYYY-MM-DD or ""
   apply_url, job_id, board, board_url
 """
+import functools
 import json
 import os
 import re
+import socket
+import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from urllib import robotparser
 
 import requests
+from urllib.parse import urljoin, urlsplit
+
+import us_geo
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 NORM_DIR = os.path.join(BASE, "contract_norm")
@@ -69,8 +77,76 @@ def norm_files(norm_dir=None):
         if stem.endswith(".prev"):
             continue
         stems[stem] = path
+    retired = retired_files(norm_dir)
     return [p for stem, p in sorted(stems.items())
-            if SUPERSEDED.get(stem) not in stems]
+            if SUPERSEDED.get(stem) not in stems
+            and stem + ".jsonl" not in retired]
+
+
+# ---- sources whose fetch has stopped working ------------------------------
+# run_all keeps <norm_dir>/_fetch_ok.json, {jsonl: {last_ok, last_status, at}}.
+# A source that has not fetched ok for RETIRE_DAYS is left out of every build
+# (norm_files above, and bh_build_combined's INCLUDE loop).  Its file stays on
+# disk and the first ok fetch brings it back -- nothing to re-list by hand.
+# Added 2026-11-24 for themuse: Cloudflare has challenged every route since
+# 11-09, and its 246,815 rows from 11-06 (113k still inside the 90-day posted
+# window) were being served as live until they aged out in February.
+FETCH_OK_NAME = "_fetch_ok.json"
+RETIRE_DAYS = 14
+# Per-file overrides of RETIRE_DAYS (2026-12-20).  icims: iCIMS has answered
+# HTTP 504 platform-wide since 12-18 (last ok 12-16), and at 14 days its
+# 11,063 main rows would leave every build on 12-31 -- rows the 90-day posted
+# window still holds and that come straight back with the first ok fetch.  A
+# vendor outage of 2-4 weeks is not a dead source; a bot wall (themuse,
+# jobgether) is, and keeps the default.
+RETIRE_DAYS_BY_FILE = {"icims.jsonl": 30}
+
+
+def retired_files(norm_dir=None, today=None):
+    """{jsonl basename: last good date} for the ledgered files to leave out.
+
+    Retired = the latest ledgered fetch was NOT ok and the last good data is
+    older than RETIRE_DAYS (RETIRE_DAYS_BY_FILE for the files it names).
+    "Older than" is strict: a last ok of 12-10 is still built on 12-24 (14
+    days old) and is out from 12-25 -- ISO dates compare correctly as
+    strings, and the boundary is the documented rule, not an off-by-one
+    (norm_retire_selftest pins it).  "Last good" is last_ok, or the file's mtime when
+    the ledger has none (the ledger began after themuse was walled, so themuse
+    never got a last_ok).  A file absent from the ledger, or whose latest fetch
+    was ok, is never retired; a missing or unreadable ledger retires nothing.
+
+    Only contract_norm sources: since 2026-11-25 run_all also ledgers the
+    rotated family dumps that live in BASE (personio_all_jobs.jsonl,
+    getro_all_jobs.jsonl, ... -- "restored" after a row-check FALLBACK), so a
+    ledger name with no file in norm_dir is not a source here and is never
+    retired."""
+    norm_dir = norm_dir or NORM_DIR
+    try:
+        with open(os.path.join(norm_dir, FETCH_OK_NAME), encoding="utf-8") as f:
+            led = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(led, dict):
+        return {}
+    today = today or date.today()
+    out = {}
+    for name, e in led.items():
+        if not isinstance(e, dict) or e.get("last_status") == "ok":
+            continue
+        cutoff = (today - timedelta(
+            days=RETIRE_DAYS_BY_FILE.get(name, RETIRE_DAYS))).isoformat()
+        path = os.path.join(norm_dir, name)
+        if not os.path.isfile(path):
+            continue
+        good = str(e.get("last_ok") or "")[:10]
+        if not good:
+            try:
+                good = date.fromtimestamp(os.path.getmtime(path)).isoformat()
+            except OSError:
+                continue
+        if good < cutoff:
+            out[name] = good
+    return out
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -91,6 +167,9 @@ COLUMNS = [
     # promotes such a row to a tier-1 canon_key, which a custom domain can
     # never produce.  Appended LAST for the same reason delisted_on was.
     "job_url",
+    # The date a fetcher last listed this posting (stamped at write time by
+    # stamp_seen).  Unlike `posted`, it exists on every row.  Appended LAST.
+    "seen_on",
 ]
 
 # ---- contract/temp classification -----------------------------------------
@@ -212,6 +291,10 @@ def work_mode(remote=None, hybrid=None, text=""):
         return "Remote"
     if hybrid is True:
         return "Hybrid"
+    # Literal substrings, remote before hybrid, exactly as before Plan 2: the
+    # text here is often a TITLE ("(Hybrid Telework)", "Virtual Sitter"), so the
+    # wider remote vocabulary stays at build time, on LOCATION text only
+    # (all_jobs_build.is_remote / ma_remote_build.is_remote).
     t = (text or "").lower()
     if "remote" in t:
         return "Remote"
@@ -220,8 +303,30 @@ def work_mode(remote=None, hybrid=None, text=""):
     return ""
 
 
-def ymd(ts=None, iso=None):
-    """YYYY-MM-DD from a unix ts (s or ms) or an ISO string.
+def ashby_work_mode(job):
+    """(work_mode, remote) for an Ashby posting.
+
+    Ashby sets isRemote True for Hybrid jobs, so an explicit workplaceType
+    wins; isRemote and "remote" in the location are consulted only when
+    workplaceType is missing or blank.
+    """
+    wt = str(job.get("workplaceType") or "").strip().lower()
+    if wt:
+        if wt == "remote":
+            return "Remote", True
+        if wt == "hybrid":
+            return "Hybrid", False
+        return "On-site", False
+    if job.get("isRemote") is True:
+        return "Remote", True
+    if "remote" in str(job.get("location") or "").lower():
+        return "Remote", True
+    return "", False
+
+
+def ymd(ts=None, iso=None, rel=None):
+    """YYYY-MM-DD from a unix ts (s or ms), an ISO / RFC-822 string, or a
+    relative phrase (rel="Posted 3 days ago", measured from date.today()).
 
     A trailing alphabetic timezone name is stripped before parsing.  This is
     not cosmetic: Python 3.9's datetime.fromisoformat is strict, and Recruitee
@@ -246,16 +351,575 @@ def ymd(ts=None, iso=None):
             m = re.search(r"\s+([A-Za-z]{2,5})$", s)
             if m:
                 s = s[:m.start()]
-            return datetime.fromisoformat(s).strftime("%Y-%m-%d")
+            try:
+                return datetime.fromisoformat(s).strftime("%Y-%m-%d")
+            except ValueError:
+                pass
+            try:  # RFC-822 / RFC-2822 ("Tue, 17 Nov 2026 14:05:00 +0000")
+                return parsedate_to_datetime(str(iso).strip()).strftime(
+                    "%Y-%m-%d")
+            except (TypeError, ValueError, IndexError):
+                return ""
+        if rel:
+            m = _REL_RE.match(str(rel))
+            if m:
+                g = m.groups()
+                if g[0] is None:
+                    g = g[3:]
+                today = date.today()
+                if g[0].lower() == "today":
+                    return today.isoformat()
+                if g[0].lower() == "yesterday":
+                    return (today - timedelta(days=1)).isoformat()
+                n, unit = int(g[1]), g[2].lower()
+                days = {"minute": 0, "hour": 0, "day": n, "week": 7 * n,
+                        "month": 30 * n}[unit]
+                return (today - timedelta(days=days)).isoformat()
     except (ValueError, OSError, OverflowError):
         return ""
     return ""
 
 
+_REL_RE = re.compile(
+    r"^\s*(?:re)?posted\s+(today|yesterday|(\d+)\s+(minute|hour|day|week|month)s?\s+ago)\s*[.,;:!)]*\s*$"
+    r"|^\s*(today|yesterday|(\d+)\s+(minute|hour|day|week|month)s?\s+ago)\s*[.,;:!)]*\s*$",
+    re.I)
+
+
+def safe_url(u):
+    """u stripped when it is an absolute http(s) URL with a host, else "" (a third-party
+    "javascript:" / "data:" / protocol-relative value must never reach an href)."""
+    if not isinstance(u, str):
+        return ""
+    u = u.strip()
+    try:
+        sp = urlsplit(u)
+    except ValueError:
+        return ""
+    return u if sp.scheme in ("http", "https") and sp.netloc else ""
+
+
+def safe_row(r):
+    """r with apply_url / job_url / board_url passed through safe_url; None when both
+    apply_url and job_url are unsafe (the row has no usable link).  An unsafe apply_url
+    falls back to a safe job_url."""
+    for k in ("apply_url", "job_url", "board_url"):
+        r[k] = safe_url(r.get(k))
+    if not r["apply_url"]:
+        r["apply_url"] = r["job_url"]
+    return r if r["apply_url"] else None
+
+
+_URL_JUNK = re.compile(r"[\x00-\x20\x7f]")       # a browser drops these inside a scheme
+_URL_SCHEME = re.compile(r"(?i)([a-z][a-z0-9+.-]*):")
+
+
+def link_ok(u):
+    """False for a value whose scheme is not http, https or mailto.  A posting's
+    link is third-party text that ends up in an href, so "javascript:" and
+    "data:" (also spelled "java\\tscript:") must not survive to a row."""
+    m = _URL_SCHEME.match(_URL_JUNK.sub("", str(u)))
+    return not m or m.group(1).lower() in ("http", "https", "mailto")
+
+
+def get_on_host(get, url, host, hops=3, **kw):
+    """get(url) that never leaves https://`host` (or its www.), redirects
+    included; None when the URL or any hop would.  A sitemap is third-party
+    input: without this, a <loc> naming localhost or a LAN address is fetched."""
+    from sitemap_jobs_fetch import canon_url       # lazy: that module imports this one
+    home = host.lower()
+    home = home[4:] if home.startswith("www.") else home
+    for _ in range(hops + 1):
+        u = canon_url(url)
+        sp = urlsplit(u) if u else None
+        if not sp or sp.scheme != "https" or sp.port or sp.hostname not in (home, "www." + home):
+            return None
+        r = get(u, allow_redirects=False, **kw)
+        if r.status_code not in (301, 302, 303, 307, 308):
+            return r
+        url = urljoin(u, r.headers.get("Location") or "")
+    return None
+
+
+def get_public(get, url, hops=5, resolver=socket.getaddrinfo, **kw):
+    """get(url) for a host the caller cannot name in advance: every hop must be
+    http(s) on a default port at a host that resolves only to public addresses,
+    else None.  (The connection resolves the name again, so this stops a stored
+    or redirected internal address, not a DNS server that lies on purpose.)"""
+    from sitemap_jobs_fetch import _public_ip, canon_url       # lazy, as above
+    for _ in range(hops + 1):
+        u = canon_url(url)
+        if not u:
+            return None
+        ips = {a[4][0] for a in _resolve(urlsplit(u).hostname, resolver)}
+        if not ips or not all(_public_ip(i) for i in ips):
+            return None
+        r = get(u, allow_redirects=False, **kw)
+        if r.status_code not in (301, 302, 303, 307, 308):
+            return r
+        url = urljoin(u, r.headers.get("Location") or "")
+    return None
+
+
+@functools.lru_cache(maxsize=4096)
+def _resolve(host, resolver):
+    try:
+        return tuple(resolver(host, None))
+    except (OSError, UnicodeError):
+        return ()
+
+
 def row(**kw):
     r = {c: kw.get(c, "") for c in COLUMNS}
+    for c in ("apply_url", "job_url", "board_url"):
+        if r[c] and not link_ok(r[c]):
+            r[c] = ""
     r["remote"] = bool(kw.get("remote"))
-    return r
+    return canon_country(r)
+
+
+_US_SPELL = us_geo._US_COUNTRY_OK
+_CITY_ST_COUNTRY = re.compile(r"^(.+?),\s*([A-Za-z]{2})\s*$")
+_CITY_NAME_COUNTRY = re.compile(r"^(.+?),\s*([A-Za-z][A-Za-z .]+?)\s*$")
+# What a fetcher parks in `country` when the ATS has no country: hours, shifts,
+# employment types, on-site/hybrid, n/a.  Blanked.  "Remote" / "Worldwide" /
+# "Global" / "Anywhere" are NOT placeholders here: the build reads them as "a
+# country was stated and it is not the US" (infer_candidate, F5), so they stay.
+_CC_PLACEHOLDER = re.compile(
+    r"\d+\s*(?:hours?|hrs?)(?:\s*(?:per|/)\s*week)?"
+    r"|(?:(?:day|night|evening|swing|rotating|weekend|overnight|1st|2nd|3rd|first|second|third)\s+)?shifts?"
+    r"|full[- ]?time|part[- ]?time|regular|temporary|temp|per diem|on-?site|in[- ]office|hybrid"
+    r"|n/a|none|-?\s*none specified\s*-?", re.I)     # "NA" without the slash is Namibia
+_US_MARK = re.compile(r"\b(?:US|USA)\b|(?i:united\s+states)")
+
+
+def _cc_code_proof(code, loc, state):
+    """Strong proof that a two-letter US code that is also an ISO country code
+    ("CA", "MA", "DE", "IN", "GA" ...) means the state: the state field IS the
+    code, or the location carries an explicit US marker and names the code, or
+    (not GA: Georgia is a country) the location spells the state's full name.
+    The bare US-form shape "<Town>, CA" is never proof on its own: "Kitchener,
+    CA" and "Malsch, DE" have exactly that shape."""
+    if state.strip().upper() == code:
+        return not us_geo.FOREIGN_RE.search(loc)
+    if us_geo.FOREIGN_RE.search(loc):
+        return False
+    if _US_MARK.search(loc) and code in us_geo.states_in(loc):
+        return True
+    if code != "GA" and re.search(r"\b" + us_geo.STATE_CODES[code] + r"\b", loc, re.I):
+        return True
+    return False
+
+
+def _cc_state_of(value, loc, state):
+    """The state CODE a country value proves, else "" (no rewrite)."""
+    raw = value.strip()
+    low = raw.lower()
+    code = us_geo.STATE_BY_NAME.get(low)
+    if code:                                            # a full state name
+        return code if code != "GA" or _cc_code_proof("GA", loc, state) else ""
+    up = raw.upper()
+    if len(raw) == 2 and up in us_geo.STATE_CODES:      # a bare code
+        if up not in us_geo.ISO2_COLLIDE:
+            return up
+        return up if _cc_code_proof(up, loc, state) else ""
+    return ""
+
+
+def canon_country(d):
+    """Clean d["country"] in place, never raising.
+
+      placeholder ("40 hours", "Day shift", "Hybrid", "N/A") -> ""
+      a US state parked in the column, on STRONG proof only -> "United States",
+        with the state CODE (and city) filled in when those are blank:
+          a full state name ("Pennsylvania"; Georgia only with GA proof),
+          "<City>, <ST>" with ST a non-collide code, or a collide code with
+            _cc_code_proof (ST == the state field, or the location proves it),
+          "<City>, <state name>" (Georgia only with GA proof),
+          a bare non-collide code ("TX"),
+          a collide code ("CA", "MA") with _cc_code_proof.
+      anything else (foreign, "Remote", "Worldwide", "Kitchener, CA") untouched.
+    """
+    try:
+        c = d.get("country")
+        if c is None or c == "":
+            return d
+        c = str(c)
+        if not c.strip():
+            return d
+        if c.lower().replace(".", "").strip() in _US_SPELL:
+            return d
+        if _CC_PLACEHOLDER.fullmatch(c.strip()):
+            d["country"] = ""
+            return d
+        loc = str(d.get("location") or "")
+        state = str(d.get("state") or "")
+        city = ""
+        code = _cc_state_of(c, loc, state)
+        if not code:
+            m = _CITY_ST_COUNTRY.match(c.strip())
+            if m and m.group(2).upper() in us_geo.STATE_CODES:
+                st = m.group(2).upper()
+                if st not in us_geo.ISO2_COLLIDE or _cc_code_proof(st, loc, state):
+                    code, city = st, m.group(1).strip()
+            else:
+                m = _CITY_NAME_COUNTRY.match(c.strip())
+                if m:
+                    named = us_geo.STATE_BY_NAME.get(m.group(2).strip().lower())
+                    if named and (named != "GA" or _cc_code_proof("GA", loc, state)):
+                        code, city = named, m.group(1).strip()
+        if not code:
+            return d
+        if city and not d.get("city"):
+            d["city"] = city
+        if not state.strip():
+            d["state"] = code
+        d["country"] = "United States"
+    except Exception:
+        pass
+    return d
+
+
+_PLACEHOLDER_LOC = re.compile(
+    r"^(?:\d+\s+locations?|multiple\s+locations|various\s+locations|hybrid|on-?site)$", re.I)
+
+
+PH_FIRST = frozenset("0123456789MmVvHhOo")
+
+
+def placeholder_location(s):
+    """True when a location string names no place: blank, "3 Locations",
+    "Multiple/Various Locations", "Hybrid", "On-site"."""
+    if not s:
+        return True
+    if type(s) is not str:
+        s = str(s)
+    s = s.strip()
+    if not s:
+        return True
+    if s[0] not in PH_FIRST:        # hot path: "Boston, MA" is not a placeholder
+        return False
+    return bool(_PLACEHOLDER_LOC.match(s))
+
+
+def _addr_country(c):
+    if isinstance(c, dict):
+        c = c.get("name")
+    return str(c).strip() if isinstance(c, str) else ""
+
+
+def jobposting_geo(ld):
+    """{"city","state","country","location","remote"} from a schema.org
+    JobPosting dict.  jobLocation may be a dict or list; every address joins
+    into location with "; ".  The first address supplies city/state/country;
+    applicantLocationRequirements fills the country when it has none."""
+    out = {"city": "", "state": "", "country": "", "location": "",
+           "remote": False}
+    if not isinstance(ld, dict):
+        return out
+    locs = ld.get("jobLocation") or []
+    if isinstance(locs, dict):
+        locs = [locs]
+    parts, first = [], True
+    for loc in locs if isinstance(locs, list) else []:
+        a = loc.get("address") if isinstance(loc, dict) else None
+        if isinstance(a, str):
+            parts.append(a.strip())
+            continue
+        if not isinstance(a, dict):
+            continue
+        city = str(a.get("addressLocality") or "").strip()
+        st = str(a.get("addressRegion") or "").strip()
+        co = _addr_country(a.get("addressCountry"))
+        if first:
+            out["city"], out["state"], out["country"] = city, st, co
+            first = False
+        j = ", ".join(x for x in (city, st, co) if x)
+        if j:
+            parts.append(j)
+    out["location"] = "; ".join(parts)
+    if not out["country"]:
+        req = ld.get("applicantLocationRequirements") or []
+        if isinstance(req, (dict, str)):
+            req = [req]
+        for r in req if isinstance(req, list) else []:
+            c = _addr_country(r)
+            if c:
+                out["country"] = c
+                break
+    out["remote"] = ld.get("jobLocationType") == "TELECOMMUTE"
+    return out
+
+
+_CHALLENGE_TITLE = re.compile(
+    r"<title[^>]*>[^<]*(Just a moment|Attention Required|Access Denied)",
+    re.I)
+_CHALLENGE_MARKS = ("cf-chl", "px-captcha", "_jr/security/challenge",
+                    "Incapsula")
+
+
+def star_rules(text):
+    """(directive, value) lines of every group that names User-agent *.
+
+    Consecutive User-agent lines form ONE group (RFC 9309 2.1): in
+    "User-agent: *\\nUser-agent: Googlebot\\nDisallow: /x" the Disallow binds
+    BOTH agents, whichever of them comes first.  A rule line (allow, disallow,
+    crawl-delay) closes the run of User-agent lines, so the next User-agent
+    starts a new group.  (Ported from bigtech_fetch.robots_ok, 2026-11-18: the
+    old per-line `star = (v == "*")` dropped a grouped "*"'s rules whenever
+    another agent was named after it.)"""
+    out, star, after_rule = [], False, True
+    for line in (text or "").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if ":" not in line:
+            continue
+        k, v = [x.strip() for x in line.split(":", 1)]
+        k = k.lower()
+        if k == "user-agent":
+            star = (v == "*") if after_rule else (star or v == "*")
+            after_rule = False
+        elif k in ("allow", "disallow", "crawl-delay"):
+            after_rule = True
+            if star:
+                out.append((k, v))
+    return out
+
+
+# robots rules a robots.txt may hand robots_checker (2026-12-20).  The rest
+# are skipped; a skipped Disallow refuses the whole host (robots_checker).
+ROBOTS_MAX_RULES = 2000
+ROBOTS_MAX_RULE_LEN = 512
+_STARS = re.compile(r"\*{2,}")
+
+
+def _robots_rule(v):
+    """A robots rule value -> (literal segments between '*', anchored).  A
+    trailing '$' anchors the end (one is consumed, as the old regex did);
+    any other '$' is literal.  Runs of '*' collapse to one."""
+    anchored = v.endswith("$")
+    if anchored:
+        v = v[:-1]
+    return tuple(_STARS.sub("*", v).split("*")), anchored
+
+
+def _robots_match(rule, path):
+    """Does `path` match `rule` (_robots_rule): '*' = any run of characters,
+    a prefix match unless anchored by '$'.
+
+    Linear-time (2026-12-20).  The old re.escape -> '.*' regex backtracked:
+    one '/a*a*a*...b' rule against a long path ran for minutes.  This is the
+    classic two-pointer glob with single-star backtracking done a segment at
+    a time: each literal segment is matched at its LEFTMOST place after the
+    previous one (str.find), which is always safe for '*'-only patterns, so
+    nothing is ever retried -- O(len(path) * len(pattern)) at worst."""
+    segs, anchored = rule
+    first = segs[0]
+    if len(segs) == 1:
+        return path == first if anchored else path.startswith(first)
+    if not path.startswith(first):
+        return False
+    pos, end = len(first), len(path)
+    mids = segs[1:]
+    if anchored:
+        last = segs[-1]
+        end -= len(last)
+        if end < pos or not path.endswith(last):
+            return False
+        mids = segs[1:-1]
+    for seg in mids:
+        if seg:
+            i = path.find(seg, pos, end)
+            if i < 0:
+                return False
+            pos = i + len(seg)
+    return True
+
+
+def robots_checker(text):
+    """Return allowed(path_with_query) for User-agent *, honouring '*' and '$'
+    wildcards with longest-match precedence (Allow wins a tie) over every group
+    that names * (grouped User-agent lines included, see star_rules), AND
+    urllib's parser.
+
+    Bounded since 2026-12-20 (feed_probe reads hundreds of arbitrary employer
+    robots files a night): the first ROBOTS_MAX_RULES allow/disallow rules of
+    at most ROBOTS_MAX_RULE_LEN chars are kept, and matched in linear time
+    (_robots_match).  If a DISALLOW had to be skipped, every path is refused:
+    that host's rules cannot be fully read.  (Falling back to urllib alone
+    would be the opposite of conservative -- it never knew '*', and the
+    result here is already ANDed with it.)  A skipped Allow only makes the
+    answer stricter, so the file is read as usual."""
+    rp = robotparser.RobotFileParser()
+    rp.parse((text or "").splitlines())
+    rules, dropped_disallow = [], False
+    for k, v in star_rules(text):
+        if k in ("allow", "disallow") and v:
+            if len(rules) >= ROBOTS_MAX_RULES or len(v) > ROBOTS_MAX_RULE_LEN:
+                dropped_disallow |= k == "disallow"
+                continue
+            rules.append((len(v), k == "allow", _robots_rule(v)))
+    if dropped_disallow:
+        return lambda path: False
+
+    def allowed(path):
+        best = None
+        for n, allow, rule in rules:
+            if (best is None or (n, allow) > best) \
+                    and _robots_match(rule, path):
+                best = (n, allow)
+        mine = True if best is None else best[1]
+        return mine and rp.can_fetch("*", "https://robots.invalid" + path)
+    return allowed
+
+
+_dns_cache = {}
+_dns_lock = threading.Lock()
+DNS_CONTROL = ("example.com", "www.iana.org")
+
+
+def dns_control_ok(ttl=120, ok_ttl=5):
+    """True when the resolver answers for names that certainly exist.  A
+    FAILURE is cached `ttl` s (do not hammer a dead resolver); a success only
+    `ok_ttl` s, so a Wi-Fi drop right after a good check is noticed.  macOS reports a dead network with the same NameResolution error
+    a retired host gets, so an NXDOMAIN-shaped failure proves a host is gone
+    ONLY while this is True."""
+    now = time.time()
+    with _dns_lock:
+        if _dns_cache and now - _dns_cache["t"] < (ok_ttl if _dns_cache["ok"] else ttl):
+            return _dns_cache["ok"]
+    ok = False
+    for name in DNS_CONTROL:
+        try:
+            socket.getaddrinfo(name, 443)
+            ok = True
+            break
+        except (socket.gaierror, OSError, UnicodeError):
+            continue
+    with _dns_lock:
+        _dns_cache.update(t=now, ok=ok)
+    return ok
+
+
+def is_challenge(status, body):
+    """True when a response is a bot wall: 403/429/503, or a 200 HTML page
+    whose first 4 KB carries a page-level challenge marker (a challenge
+    <title>, cf-chl, px-captcha, _jr/security/challenge, Incapsula).  A JSON
+    body (starts with { or [) is never a challenge on a 200."""
+    if status in (403, 429, 503):
+        return True
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", "ignore")
+    elif not isinstance(body, str):
+        body = "" if body is None else str(body)
+    head = body[:4096]
+    if head.lstrip()[:1] in ("{", "["):
+        return False
+    return bool(_CHALLENGE_TITLE.search(head)) or any(
+        m in head for m in _CHALLENGE_MARKS)
+
+
+def _rank(r):
+    """Newest-first rank for the keep_window_merge ceiling: posted (seen_on when
+    undated), then seen_on."""
+    so = str(r.get("seen_on") or "")
+    return (str(r.get("posted") or "") or so, so)
+
+
+def keep_window_merge(out_path, new_rows, key=("source", "job_id"),
+                      keep_days=45, today=None, drop=None, max_rows=None):
+    """Merge new_rows into the JSONL at out_path.  New rows replace old rows
+    with the same key; old rows not re-seen are kept while seen_on (posted
+    when seen_on is blank) >= today - keep_days.  Written to out_path + ".tmp"
+    then os.replace'd.  Returns (n_new, n_kept_old, n_dropped_old).
+    today defaults to the UTC date; a malformed today raises ValueError.
+
+    STREAMED (2026-11-18): only new_rows (plus a compact hash of each old key,
+    for the dedupe) are held in memory.  Each old line is parsed for its key and
+    dates and, when kept, copied to the output BYTE FOR BYTE -- the whole-file
+    load this replaced cost 5-10 GB per merge at NLx volume (1.5-3M rows).
+    Undecodable / non-JSON / non-object lines are skipped; of two old lines with
+    one key the FIRST wins.
+
+    drop(row) -> True drops an old row that was not re-seen regardless of the
+    window (a source re-read whole, an employer now piped direct).
+    max_rows caps the result at the newest max_rows rows by (posted, else
+    seen_on; then seen_on) -- a second streamed pass; capped new rows leave
+    n_new and capped old rows count as dropped."""
+    if today is None:
+        today = datetime.now(timezone.utc).date().isoformat()
+    else:
+        today = date.fromisoformat(str(today)).isoformat()  # ValueError
+    cut = (date.fromisoformat(today) - timedelta(days=keep_days)).isoformat()
+
+    def kf(r):
+        return tuple(r.get(k) for k in key)
+    new = {}
+    for r in new_rows:
+        new[kf(r)] = stamp_seen(r, today)
+    seen, hist = set(), {}
+    kept = dropped = 0
+    tmp = out_path + ".tmp"
+    with open(tmp, "wb") as fo:
+        if os.path.exists(out_path):
+            with open(out_path, "rb") as fi:
+                for line in fi:
+                    try:
+                        r = json.loads(line)
+                        if not isinstance(r, dict):
+                            continue
+                        k = kf(r)
+                        if k in new:
+                            continue
+                        h = hash(k)
+                    except (ValueError, TypeError):   # incl. UnicodeDecodeError
+                        continue
+                    if h in seen:
+                        continue
+                    seen.add(h)
+                    d = str(r.get("seen_on") or r.get("posted") or "")
+                    if (drop is not None and drop(r)) or (d and d < cut):
+                        dropped += 1
+                        continue
+                    fo.write(line if line.endswith(b"\n") else line + b"\n")
+                    kept += 1
+                    if max_rows:
+                        rk = _rank(r)
+                        hist[rk] = hist.get(rk, 0) + 1
+        for r in new.values():
+            fo.write((json.dumps(r) + "\n").encode("utf-8"))
+            if max_rows:
+                rk = _rank(r)
+                hist[rk] = hist.get(rk, 0) + 1
+    n_new = len(new)
+    if max_rows and kept + n_new > max_rows:
+        room, take = max_rows, {}
+        for rk in sorted(hist, reverse=True):         # newest ranks first
+            take[rk] = min(hist[rk], room)
+            room -= take[rk]
+            if room <= 0:
+                break
+        tmp2, n_old = out_path + ".tmp2", kept       # old lines come first
+        with open(tmp, "rb") as fi, open(tmp2, "wb") as fo:
+            for i, line in enumerate(fi):
+                rk = _rank(json.loads(line))
+                if take.get(rk, 0) > 0:
+                    take[rk] -= 1
+                    fo.write(line)
+                elif i < n_old:
+                    kept -= 1
+                    dropped += 1
+                else:
+                    n_new -= 1
+        os.replace(tmp2, tmp)
+    os.replace(tmp, out_path)
+    return n_new, kept, dropped
+
+
+def stamp_seen(d, today=None):
+    """Set d["seen_on"] to today (ISO) when blank or missing; return d."""
+    if not d.get("seen_on"):
+        d["seen_on"] = today or datetime.now().date().isoformat()
+    return d
 
 
 # ---- http ------------------------------------------------------------------
@@ -302,7 +966,7 @@ class Writer:
         self.n = 0
 
     def write(self, d):
-        self.f.write(json.dumps(d) + "\n")
+        self.f.write(json.dumps(stamp_seen(d)) + "\n")
         self.n += 1
         if self.n % 500 == 0:
             self.f.flush()

@@ -77,11 +77,11 @@ ROWS = [
      "documented", "https://www.aerotek.com/en/job-search",
      "Same Phenom family; widget host differs per brand (probe the site's "
      "network calls for its /widgets or search API host)."],
-    ["Robert Half", "agency", "key_required", "employmentType facet",
-     "documented",
-     "POST https://www.roberthalf.com/bin/jobSearchServlet (Cloudflare)",
-     "Contract/temp specialist. JSON servlet exists but is Cloudflare-"
-     "protected; needs browser-context headers."],
+    ["Robert Half", "agency", "scrape", "emptype Temp / Temp to Perm",
+     "harvested",
+     "https://www.roberthalf.com/us/en/jobs/all/<slug> (initialResults)",
+     "Contract/temp specialist. staffing_fetch.py reads the JSON each search "
+     "page embeds; AI slugs only, title-filtered (slugs are full-text)."],
     ["Insight Global", "agency", "scrape", "employment type", "documented",
      "https://jobs.insightglobal.com/find-a-job/",
      "Major US contract staffing; ASP.NET board, search API behind it."],
@@ -154,11 +154,11 @@ ROWS = [
     ["JobServe", "marketplace", "scrape", "Contract job type", "documented",
      "https://www.jobserve.com/us/en/Job-Search/",
      "One of the oldest contract job boards (IT/tech, US+UK)."],
-    ["Dice", "aggregator", "key_required",
-     "filters.employmentType=CONTRACTS", "needs_key",
-     "https://job-search-api.svc.dhigroupinc.com/v1/dice/jobs/search",
-     "Tech board with a strong CONTRACTS filter; API needs an x-api-key "
-     "extracted from the site bundle (403 without it)."],
+    ["Dice", "aggregator", "scrape",
+     "employmentType Contract / C2H", "harvested",
+     "https://www.dice.com/jobs?q=..&filters.workplaceTypes=Remote",
+     "Tech board, mostly staffing resellers. staffing_fetch.py parses the "
+     "search page's flight data keyless; AI queries, remote, 7-day window."],
 
     # ---------------- vetted talent networks (application-gated) ----------
     ["Toptal", "talent_network", "closed_apply", "all contract", "gated",

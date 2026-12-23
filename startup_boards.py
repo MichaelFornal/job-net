@@ -252,10 +252,11 @@ def main():
     order = {"vc": 0, "ecosystem": 1, "junk": 2}
     out.sort(key=lambda r: (order[r["verdict"]], -r["n_companies"]))
 
-    with open(OUT, "w", newline="", encoding="utf-8") as f:
+    with open(OUT + ".tmp", "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
         w.writerows(out)
+    os.replace(OUT + ".tmp", OUT)       # atomic: a crash leaves the old sheet
 
     counts = {}
     for r in out:

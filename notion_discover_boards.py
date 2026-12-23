@@ -39,6 +39,7 @@ import sys
 import time
 
 import slug_common as sc
+import candidates_common as cnd
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SMOKE = int(os.environ.get("SMOKE") or 0)
@@ -164,7 +165,7 @@ def from_cdx(add, state):
                 sc.save_state(STATE_JSON, state)
                 return from_cdx(add, state)
             # Durability before bookkeeping: a page must never be recorded
-            # done before its rows are on disk (slug_discover_boards.py).
+            # done before its rows are on disk (slug_discover_boards.py:70).
             with open(RAW_TXT, "a", encoding="utf-8") as f:
                 for ln in lines:
                     f.write(ln + "\n")
@@ -227,12 +228,14 @@ def main(argv=None):
         print("SMOKE MODE: %d candidates, artifacts prefixed '%s'"
               % (len(rows), PFX), flush=True)
 
+    _prev = cnd.snapshot(OUT_CSV)
     with open(OUT_CSV, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["host", "path", "page_id", "grammar", "sources"])
         for d in rows:
             w.writerow([d["host"], d["path"], d["page_id"], d["grammar"],
                         "|".join(sorted(x for x in d["sources"] if x))])
+    cnd.readmit(OUT_CSV, _prev, ('host', 'path'))
     sc.save_state(STATE_JSON, state)
 
     nhex = sum(1 for d in rows if d["grammar"] == "hex")

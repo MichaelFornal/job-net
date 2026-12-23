@@ -56,7 +56,11 @@ COLUMNS = ["title", "company", "location", "work_mode", "remote",
            "salary_range_raw", "equity", "company_batch", "company_stage",
            "company_size", "company_industry", "company_website",
            "apply_url", "signup_url", "job_url", "board", "board_url",
-           "yc_job_id"]
+           "yc_job_id",
+           # Blank for a row this run fetched (all_jobs_build stamps the
+           # file's date); set on a row yc_fetch_jobs CARRIED from the
+           # previous generation, so the master window sees its real age.
+           "seen_on"]
 IDX = {c: i for i, c in enumerate(COLUMNS)}
 N = len(COLUMNS)
 
@@ -174,6 +178,7 @@ def norm(rec, ledger, companies):
     r[IDX["board"]] = I(slug)
     r[IDX["board_url"]] = I(rec.get("board_url") or "")
     r[IDX["yc_job_id"]] = jid
+    r[IDX["seen_on"]] = I(rec.get("seen_on") or "")
     return r
 
 
@@ -295,7 +300,8 @@ def write_xlsx(rows):
               "company_batch": 12, "company_stage": 12, "company_size": 11,
               "company_industry": 18, "company_website": 30,
               "apply_url": 56, "signup_url": 46, "job_url": 56,
-              "board": 22, "board_url": 46, "yc_job_id": 10}
+              "board": 22, "board_url": 46, "yc_job_id": 10,
+              "seen_on": 11}
     for i, c in enumerate(COLUMNS, 1):
         ws.column_dimensions[get_column_letter(i)].width = widths.get(c, 14)
     hdr = []

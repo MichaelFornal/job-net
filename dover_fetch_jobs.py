@@ -32,6 +32,7 @@ import sys
 import threading
 import time
 import concurrent.futures as cf
+import zlib
 from datetime import datetime, timezone
 
 import requests
@@ -44,6 +45,13 @@ BOARDS_CSV = os.path.join(BASE, PFX + "dover_job_boards.csv")
 OUT_JSONL = os.path.join(BASE, PFX + "dover_all_jobs.jsonl")
 STATE_JSON = os.path.join(BASE, PFX + "dover_fetch_state.json")
 LEDGER_JSON = os.path.join(BASE, PFX + "dover_posted_ledger.json")
+# The previous generation (run_all rotates the live JSONL to this before the
+# fetch).  Its rows hold the level-2 detail fields of every job already seen.
+PREV_JSONL = os.path.join(BASE, PFX + "dover_all_jobs.prev.jsonl")
+# {"run_id": RUN_ALL_RUN_ID, "boards": {slug: fresh rows}} for every board
+# this run finished, written at the end of main(): run_all's row check judges
+# those boards per board when the run id is its own (as personio / yc).
+SETTLED_JSON = os.path.join(BASE, PFX + "dover_settled.json")
 
 JOBS = "https://app.dover.com/api/v1/careers-page/%s/jobs"
 DETAIL = "https://app.dover.com/api/v1/inbound/application-portal-job/%s"
@@ -70,6 +78,7 @@ _auth_fail = [0]          # consecutive level-2 401/403
 _detail_off = [False]
 _state = {}
 _ledger = {}
+_prev_detail = {}         # job id -> the previous generation's merged job
 
 
 def throttle():
@@ -148,6 +157,45 @@ def get(s, url, note_auth=False):
     raise RuntimeError(last or "unknown")
 
 
+def load_prev_detail(path):
+    """{job id: merged job} from the previous generation.  A job whose detail
+    call failed there (detail_failed) is left out, so it is fetched again."""
+    out = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    j = (json.loads(line) or {}).get("job")
+                except ValueError:
+                    continue
+                if (isinstance(j, dict) and j.get("id")
+                        and not j.get("detail_failed")):
+                    out[str(j["id"])] = j
+    except OSError:
+        pass
+    return out
+
+
+def settled_boards(boards, state):
+    """The sidecar run_all's row check reads: board slug -> fresh rows."""
+    boards_done = {}
+    for b in boards:
+        st = state.get(b["uuid"]) or {}
+        if st.get("status") == "done":
+            slug = b.get("slug") or ""
+            boards_done[slug] = (boards_done.get(slug, 0)
+                                 + int(st.get("fetched") or 0))
+    return {"run_id": os.environ.get("RUN_ALL_RUN_ID"),
+            "boards": boards_done}
+
+
+def due_refresh(jid, day=None):
+    """True for ~1/7 of ids each night (stable crc32, not salted hash()):
+    their detail is re-fetched so carried detail never goes stale > ~7 days."""
+    day = day if day is not None else datetime.now(timezone.utc).timetuple().tm_yday
+    return zlib.crc32(str(jid).encode("utf-8")) % 7 == day % 7
+
+
 def fetch_board(b):
     uu = b["uuid"]
     s = requests.Session()
@@ -173,7 +221,22 @@ def fetch_board(b):
         for j in out:
             jid = j.get("id")
             rec = {k: v for k, v in j.items() if k not in STRIP}
-            if jid and not _detail_off[0]:
+            known = _prev_detail.get(str(jid)) if jid else None
+            if known is not None and str(jid) not in _ledger:
+                known = None
+
+            def carry():
+                for k, v in known.items():
+                    if k not in STRIP and k not in j:
+                        rec[k] = v
+
+            if known is not None and not due_refresh(jid):
+                # Already seen (its posted date is fixed in the ledger) and
+                # its detail is in the previous generation: carry the detail
+                # fields, spend no request.  ~39 new jobs a night against
+                # ~1,400 requests before 2026-11-25.
+                carry()
+            elif jid and not _detail_off[0]:
                 try:
                     d, why = get(s, DETAIL % jid, note_auth=True)
                 except RuntimeError:
@@ -185,6 +248,16 @@ def fetch_board(b):
                         if k not in STRIP:
                             rec.setdefault(k, v)
                             rec[k] = v if k not in j else rec[k]
+                elif known is not None:
+                    carry()         # a due refresh that failed keeps the old
+                else:
+                    rec["detail_failed"] = True
+            elif jid:
+                # Detail endpoint shut off for the night: keep what we had, or
+                # mark the row so tomorrow fetches it instead of carrying a
+                # detail-less row forever.
+                if known is not None:
+                    carry()
                 else:
                     rec["detail_failed"] = True
             merged.append(rec)
@@ -201,9 +274,10 @@ def main():
     if free_gb < MIN_FREE_GB:
         raise SystemExit("only %.1f GB free — refusing to start" % free_gb)
 
-    global _state, _ledger
+    global _state, _ledger, _prev_detail
     _state = load_json(STATE_JSON, {})
     _ledger = load_json(LEDGER_JSON, {})
+    _prev_detail = load_prev_detail(PREV_JSONL)
 
     with open(BOARDS_CSV, newline="", encoding="utf-8") as f:
         boards = list(csv.DictReader(f))
@@ -269,6 +343,9 @@ def main():
                         print("  %d/%d boards | %d jobs"
                               % (ndone, len(todo), total), flush=True)
     save_json(LEDGER_JSON, _ledger)
+    # The state is this run's (run_all's rotation deletes it; a supervised
+    # retry keeps the run id), so every "done" board is one this run settled.
+    save_json(SETTLED_JSON, settled_boards(boards, _state))
     print("\nDone. %d job rows in %s; %d boards failed%s"
           % (total, OUT_JSONL, nfail,
              " (re-run to retry)" if nfail else ""), flush=True)

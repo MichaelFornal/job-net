@@ -16,7 +16,8 @@
 # deleted.  The *_posted_ledger.json files are NEVER touched.
 #
 # Detach with nohup; plain background jobs get killed mid-run here.
-cd /Users/michaelfornal/Documents/jb || exit 1
+. "$(dirname "$0")/detach_self.sh"   # nohup'd? outlive the launching session (see file)
+cd "$(dirname "$0")" || exit 1
 
 LOGD=logs/refresh_$(date -u +%F)
 mkdir -p "$LOGD"

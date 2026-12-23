@@ -128,6 +128,16 @@ LOCALE = "en_US"
 PAGESIZE = 99          # trap (4): 100 silently degrades to 20
 MAX_PAGES = 12         # trap (2): the honest depth ceiling
 KEYWORDS = "remote"    # the spine of the sweep
+# KEYWORD SPLIT for capped STATE partitions, 2026-11-10.  A whole-state
+# partition holds far more than the 12 x 99 rows the API will page, and the
+# only split was sort order: 54 states capped on every run, ~107k postings per
+# sweep out of reach (California 24,719 hits, Texas 23,064).  When a state
+# partition caps, it is re-queried as "remote <kw>" for the role families this
+# corpus is for.  The splits overlap -- _seen dedupes -- and each is its own
+# partition with its own depth ceiling.  CJ_KW_SPLIT="" turns it off.
+KW_SPLIT = [k.strip() for k in (os.environ.get(
+    "CJ_KW_SPLIT", "software,engineer,AI,data,product,analyst,developer,"
+    "machine learning,solutions,automation")).split(",") if k.strip()]
 
 DEADLINE_S = float(os.environ.get("CJ_DEADLINE") or 1200)
 RPS = float(os.environ.get("CJ_RPS") or 5.0)
@@ -233,6 +243,7 @@ METROS = [
     "Des Moines, IA", "Cedar Rapids, IA", "Wichita, KS", "Topeka, KS",
     "Washington, DC",
 ]
+_STATE_SET = set(STATES)
 
 # ---- location parsing ------------------------------------------------------
 ABBR = {
@@ -468,10 +479,11 @@ def backoff(sec, grow=True):
 #   transient  timeouts, 5xx, 429 that outlived the retries — MUST NOT be
 #              recorded as an empty partition; the state file keeps the
 #              partition open so a re-run retries it
-def fetch_page(s, location, ct, cp, sort, page):
+def fetch_page(s, location, ct, cp, sort, page, kw=""):
     params = {
         "affid": AFFID, "user_ip": "8.8.8.8", "user_agent": cc.UA,
-        "url": REFERER, "locale_code": LOCALE, "keywords": KEYWORDS,
+        "url": REFERER, "locale_code": LOCALE,
+        "keywords": KEYWORDS + (" " + kw if kw else ""),
         "location": location, "sort": sort, "page": page,
         "pagesize": PAGESIZE}
     if ct:
@@ -553,8 +565,22 @@ def done_one():
             _heap_lock.notify_all()
 
 
+def _due(state, key):
+    """Should a runtime-pushed variant run?  Absent, or a 'done' older than the
+    TTL.  The sort variants used `key not in state`, so a variant finished once
+    was never re-queued (its base partition expired on the TTL, it did not)."""
+    ent = state.get(key)
+    if not ent:
+        return True
+    if ent.get("status") != "done":
+        return ent.get("status") != "unresolved_location"
+    ts = ent.get("ts")
+    return ts is None or (time.time() - ts) > TTL_DAYS * 86400
+
+
 def tkey(t):
-    return "%s|%s|%s|%s" % (t["loc"], t["ct"] or "-", t["cp"] or "-", t["sort"])
+    k = "%s|%s|%s|%s" % (t["loc"], t["ct"] or "-", t["cp"] or "-", t["sort"])
+    return k + ("|kw=" + t["kw"] if t.get("kw") else "")
 
 
 def run_task(s, prio, task, out, state):
@@ -572,7 +598,7 @@ def run_task(s, prio, task, out, state):
             with _lock:
                 state[k] = {"status": "deadline", "pages": page - 1}
             return written, False
-        jobs, h, st = fetch_page(s, loc, ct, cp, sort, page)
+        jobs, h, st = fetch_page(s, loc, ct, cp, sort, page, task.get("kw", ""))
         if page == 1:
             hits = h
         if st.startswith("transient"):
@@ -675,8 +701,15 @@ def worker(out, state):
                 if capped and task["sort"] == "date":
                     for so in ("relevance", "salary"):
                         nt = dict(task, sort=so)
-                        if tkey(nt) not in state:
+                        if _due(state, tkey(nt)):
                             push(prio + 10, nt)
+                    # A capped STATE (not metro, not already a split) also
+                    # gets the keyword split -- see KW_SPLIT.
+                    if not task.get("kw") and task["loc"] in _STATE_SET:
+                        for kw in KW_SPLIT:
+                            nt = dict(task, kw=kw)
+                            if _due(state, tkey(nt)):
+                                push(prio + 12, nt)
             except Exception as e:                       # noqa: BLE001
                 with _lock:
                     _stats["crash"] += 1

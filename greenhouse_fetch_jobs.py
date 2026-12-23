@@ -31,6 +31,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
+import jd_capture
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 BOARDS_CSV = os.path.join(BASE, "greenhouse_job_boards.csv")
 OUT_JSONL = os.path.join(BASE, "greenhouse_all_jobs.jsonl")
@@ -86,6 +88,15 @@ def fetch_board(board):
                 if isinstance(total, int) and total != len(jobs):
                     note = f"meta.total {total} != {len(jobs)} fetched"
                 for j in jobs:
+                    # Keep the text BEFORE the strip pops it.  `content` is the
+                    # description and it is already in this response -- the
+                    # ?content=true endpoint was always paying for it.  metadata
+                    # rides along: ~53% non-null, and it carries the structured
+                    # clearance / sponsorship answers the master loader drops.
+                    jd_capture.capture(
+                        "greenhouse", board["token"], j.get("id"),
+                        j.get("absolute_url"), (j.get("content"),),
+                        j.get("metadata"))
                     for k in STRIP:
                         j.pop(k, None)
                 return jobs, note
@@ -171,6 +182,10 @@ def main():
                     print(f"  {ndone}/{len(todo)} boards | {total} jobs "
                           f"| eta {eta:.0f}m", flush=True)
     out.close()
+    # Flush the JD buffer before exiting: capture() batches at 200 rows,
+    # so without this the tail of every run is silently dropped.  No-op
+    # unless JB_CAPTURE_JD is set.
+    jd_capture.flush()
     print(f"\nDone. {total} job rows in {OUT_JSONL}; {nfail} boards failed"
           + (" (re-run to retry)" if nfail else ""), flush=True)
     raise SystemExit(1 if nfail else 0)

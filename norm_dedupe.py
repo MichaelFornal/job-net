@@ -166,8 +166,21 @@ def dedupe(path, dry=False, min_dups=1):
                         cur = json.loads(line)
                     except ValueError:
                         continue
+                    # seen_on (the date a fetcher last listed the posting)
+                    # carries forward as a MAX too, exactly like posted and
+                    # like bh_build_combined._merge.  Without it the first
+                    # copy's sighting date sticks forever on append-and-
+                    # refetch families (workday, oracle, icims, ...) and the
+                    # master window cuts postings that are still listed.
+                    # ISO strings compare as dates; a blank never wins.
+                    changed = False
                     if (cur.get("posted") or "") > (keep.get("posted") or ""):
                         keep["posted"] = cur["posted"]
+                        changed = True
+                    if (cur.get("seen_on") or "") > (keep.get("seen_on") or ""):
+                        keep["seen_on"] = cur["seen_on"]
+                        changed = True
+                    if changed:
                         best[k] = json.dumps(keep, ensure_ascii=False)
             for k in order:
                 w.write(best[k] + "\n")

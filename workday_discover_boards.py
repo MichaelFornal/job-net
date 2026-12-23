@@ -31,9 +31,15 @@ THREE TRAPS, all measured 2026-08-20:
      aade-wd106) plus -preview/-gold copies.  A page-0 sample reads the whole
      platform as ~19 tenants.  Only ^wd\\d+$ is production.
 
-  2. CASE IS LOAD-BEARING.  {site} is case-sensitive
-     ("SwisscomExternalCareers"), and a SURT urlkey is lowercased -- which is
-     why the apexes ask for fl=original and this parser reads real URLs.
+  2. CASE IS PRESERVED, NOT MATCHED.  {site} is published case-preserved
+     ("SwisscomExternalCareers") and a SURT urlkey is lowercased -- which is
+     why the apexes ask for fl=original and this parser reads real URLs, so
+     the board_url/apply_url we emit carry Workday's own spelling.  But CXS
+     MATCHES the site case-insensitively (measured 2026-10-10: cvshealth/wd1
+     CVS_Health_Careers and cvs_health_careers return the same 18,794
+     postings), so "is this board known?" is asked on the lowercased key --
+     otherwise every case variant in the archive is probed and merged as a
+     new board and workday_fetch pays for the same tenant twice.
 
   3. A 200 IS NOT A BOARD.  Per workday_fetch's header, a retired tenant
      resolves (wildcard DNS per pod) and the edge 303-redirects rather than
@@ -44,6 +50,7 @@ THREE TRAPS, all measured 2026-08-20:
 import argparse
 import concurrent.futures as cf
 import csv
+import datetime
 import os
 import re
 import sys
@@ -54,6 +61,7 @@ from urllib.parse import urlparse
 import requests
 
 import contract_common as cc
+import probe_common as pc
 import slug_common as sc
 import workday_fetch as wf
 
@@ -66,6 +74,11 @@ RAW_TXT = os.path.join(BASE, "slug_wayback_urls.txt")
 CC_TXT = os.path.join(BASE, "workday_cc_urls.txt")
 RAW_SOURCES = (RAW_TXT, CC_TXT)
 CAND_CSV = os.path.join(BASE, "workday_candidates.csv")
+# 2026-12-20: a board probed dead is not probed again for this many days.  With no
+# memory, --limit re-probed the same ~2,500 most-seen dead boards every night (0.0-0.3%
+# live) and the other ~880 NEW boards were never reached.  The probe date lives in
+# CAND_CSV's probed_on column.
+DEAD_MEMORY_DAYS = 30
 TENANTS_CSV = wf.TENANTS_CSV
 TAGS = {"workday-jobs": wf.JOBS_DOMAIN, "workday-site": wf.SITE_DOMAIN}
 
@@ -167,9 +180,48 @@ def load_known():
                 continue
             dom = (r.get("wd_domain") or wf.JOBS_DOMAIN).strip() \
                 or wf.JOBS_DOMAIN
-            known[(r["tenant"].lower(), r["wd_host"].lower(),
-                   r["site"], dom)] = r
+            known[_fold((r["tenant"], r["wd_host"], r["site"], dom))] = r
     return known
+
+
+def _fold(k):
+    """Case-insensitive board identity -- see trap 2 in the header."""
+    return (k[0].lower(), k[1].lower(), k[2].lower(), k[3])
+
+
+def read_verdicts(path):
+    """{folded board: (status, probed_on)} from a previous CAND_CSV; {} when the file is
+    absent or not in this script's schema."""
+    out = {}
+    if not os.path.exists(path):
+        return out
+    with open(path, newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            if not (r.get("tenant") and r.get("wd_host") and r.get("site")):
+                continue
+            k = (r["tenant"], r["wd_host"], r["site"],
+                 r.get("wd_domain") or wf.JOBS_DOMAIN)
+            out[_fold(k)] = (r.get("status") or "", (r.get("probed_on") or "").strip())
+    return out
+
+
+def recent_dead(verdicts, today, days=DEAD_MEMORY_DAYS):
+    """{folded board: probed_on} for boards probed dead fewer than `days` days before
+    `today` (per board +-30%, probe_common.ttl_for, so one night's 2,500 verdicts do not
+    all come due on the same later night).  An undated (pre-2026-12-20) or unparseable
+    date is not remembered."""
+    t = datetime.date.fromisoformat(str(today)[:10])
+    out = {}
+    for fk, (st, when) in verdicts.items():
+        if st != "dead" or not when:
+            continue
+        try:
+            age = (t - datetime.date.fromisoformat(when[:10])).days
+        except ValueError:
+            continue
+        if 0 <= age < pc.ttl_for("/".join(fk[:3]), days):
+            out[fk] = when
+    return out
 
 
 def probe_one(board):
@@ -214,7 +266,19 @@ def main():
 
     found, skipped = parse_raw()
     known = load_known()
-    new = sorted(k for k in found if k not in known)
+    today = datetime.date.today().isoformat()
+    verdicts = read_verdicts(CAND_CSV)
+    remembered = {} if a.from_candidates else recent_dead(verdicts, today)
+    # Fold case twins among the NEW boards as well, keeping the most-seen
+    # spelling, so two variants of one unknown board are probed once.
+    new_by = {}
+    for k in found:
+        fk = _fold(k)
+        if fk in known:
+            continue
+        if fk not in new_by or found[k] > found[new_by[fk]]:
+            new_by[fk] = k
+    new = sorted(new_by.values())
     print(f"cdx rows parsed -> {len(found):,} candidate boards "
           f"({len({k[0] for k in found}):,} tenants)")
     print(f"  skipped: {dict(skipped)}")
@@ -222,6 +286,11 @@ def main():
           f"{len(known):,} boards")
     print(f"  NEW: {len(new):,} boards "
           f"({len({k[0] for k in new}):,} tenants)")
+    if remembered:
+        n0 = len(new)
+        new = [k for k in new if _fold(k) not in remembered]
+        print(f"  probed dead within {DEAD_MEMORY_DAYS} days, not re-probed: "
+              f"{n0 - len(new):,}; due: {len(new):,}")
 
     if a.limit and len(new) > a.limit:
         print(f"  --limit {a.limit}: probing the {a.limit} most-seen")
@@ -241,7 +310,8 @@ def main():
                          r.get("wd_domain") or wf.JOBS_DOMAIN)
                     if r.get("status") == "dead":
                         probed.add(k)      # keep the old refusal on record
-                    elif r.get("status") == "live" and k not in known:
+                    elif (r.get("status") == "live"
+                          and _fold(k) not in known):
                         live[k] = int(r.get("probe_jobs") or 0)
                         probed.add(k)
         print(f"replayed {len(live):,} live boards from "
@@ -268,20 +338,32 @@ def main():
         print("dry run — nothing written")
         return
 
-    with open(CAND_CSV, "w", newline="", encoding="utf-8") as f:
+    tmp = CAND_CSV + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["tenant", "wd_host", "site", "wd_domain", "cdx_hits",
-                    "probe_jobs", "status"])
+                    "probe_jobs", "status", "probed_on"])
         for k in sorted(found):
             # "dead" means PROBED AND REFUSED, never merely "not probed this
             # run".  Conflating them let a --no-probe pass followed by a
             # --from-candidates pass relabel 3,293 probed-live boards as dead
             # and destroy the very verdicts this file exists to remember.
-            st = ("known" if k in known
+            # A board remembered dead (probed within DEAD_MEMORY_DAYS) was
+            # probed and refused, so it stays "dead" with its own date.
+            fk = _fold(k)
+            st = ("known" if fk in known
                   else "live" if k in live
-                  else "dead" if k in probed else "unprobed")
+                  else "dead" if k in probed or fk in remembered
+                  else "unprobed")
+            if k in probed and not a.from_candidates:
+                when = today
+            elif st in ("live", "dead"):
+                when = remembered.get(fk) or verdicts.get(fk, ("", ""))[1]
+            else:
+                when = ""
             w.writerow([k[0], k[1], k[2], k[3], found[k],
-                        live.get(k, ""), st])
+                        live.get(k, ""), st, when])
+    os.replace(tmp, CAND_CSV)
     print(f"wrote {os.path.relpath(CAND_CSV, BASE)} ({len(found):,} rows)")
 
     if not live:

@@ -9,7 +9,8 @@ never kills the others.
   jobspresso      remote_board  WP REST /wp-json/wp/v2/job-listings   ~2,800
   hubstafftalent  remote_board  /search/jobs XHR (HTML fragment)        ~710
   dynamitejobs    remote_board  sitemap -> per-job JSON-LD              ~500
-  remoteio        remote_board  sitemap -> per-job JSON-LD            ~2,200
+  remoteio        remote_board  active-jobs sitemap -> per-job <title>/
+                                meta description, incremental      ~8,600
   justremote      remote_board  justremote-api.herokuapp.com             ~83
 
 WHY THESE ENDPOINTS AND NOT THE OBVIOUS ONES
@@ -48,6 +49,9 @@ WHY THESE ENDPOINTS AND NOT THE OBVIOUS ONES
   only route.  Because a sitemap can be an archive of dead postings, every row
   is checked against validThrough and expired postings are dropped (counted
   separately so "expired" is never confused with "fetch failed").
+  remoteio's pages lost their JSON-LD on ~2026-09-01; since 2026-12-20 it reads
+  only sitemap-active-jobs.xml and each page's <title>/meta description, and
+  crawls incrementally (see section 4).
 
 * justremote: justremote.co answers HTTP 200 with the same ~122 KB React shell
   for LITERALLY ANY path, so the site cannot be probed by status code at all.
@@ -67,8 +71,10 @@ shortcut: there is no employer URL to be had from those four.
 
 RESUMING
 --------
-smallremote_fetch_state.json records per-source status plus, for the two
-per-job-page crawls, the set of job URLs already written.  A re-run skips
+smallremote_fetch_state.json records per-source status plus, for dynamitejobs'
+per-job-page crawl, the set of job URLs already written (remoteio keeps its own
+per-URL cache, smallremote_remoteio_cache.json, and SMALLREMOTE_RIO_BUDGET caps
+its pages per pass).  A re-run skips
 finished sources and finished URLs, so an interrupted crawl resumes instead of
 duplicating rows.  SMALLREMOTE_ONLY=a,b re-runs a subset; SMALLREMOTE_FORCE=1
 re-runs a source that is already `done` (which DOES append duplicate rows —
@@ -83,6 +89,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone, timedelta
+from urllib.parse import urlsplit
 
 import requests
 
@@ -102,6 +109,28 @@ TODAY = datetime.now(timezone.utc).date()
 
 TIMEOUT = 30
 TRIES = 4
+# Whole-run time box (2026-12-20).  run_all kills this step at 40 min, and a
+# killed run writes NOTHING from the source in flight: the first live remote.io
+# pass banked 497 pages in its cache and emitted 0 rows when the deadline's
+# SIGTERM landed.  The per-page crawls check run_left() and stop early, so the
+# pass always finishes, writes its rows and saves its state inside the step.
+RUN_BUDGET_MIN = float(os.environ.get("SMALLREMOTE_BUDGET_MIN") or 30)
+T0 = time.time()
+
+
+def run_left():
+    """Seconds left in this run's time box (negative once it is spent)."""
+    return T0 + RUN_BUDGET_MIN * 60 - time.time()
+
+
+def retry_after(r, cap=60.0):
+    """The server's Retry-After in seconds (delta form only), capped; 0.0
+    when absent or unreadable."""
+    v = (getattr(r, "headers", None) or {}).get("Retry-After") or ""
+    try:
+        return min(max(float(v.strip()), 0.0), cap)
+    except ValueError:
+        return 0.0
 
 _lock = threading.Lock()
 
@@ -118,8 +147,9 @@ class Throttle:
     the floor rate, and a 7-minute walk becomes an hour.
     """
 
-    def __init__(self, rps):
+    def __init__(self, rps, max_gap=3.0):
         self.base = self.gap = 1.0 / rps
+        self.max_gap = max(max_gap, self.base)
         self.next = 0.0
         self.pause_until = 0.0
         self.good = 0
@@ -141,7 +171,7 @@ class Throttle:
     def back_off(self, secs=20.0, slow=1.4):
         with self.lk:
             self.pause_until = max(self.pause_until, time.time() + secs)
-            self.gap = min(self.gap * slow, 3.0)
+            self.gap = min(self.gap * slow, self.max_gap)
             self.good = 0
 
     def ok(self):
@@ -174,7 +204,7 @@ class Gone(Exception):
 
 
 def fetch_text(s, url, thr=None, tries=TRIES, want=None, resp_out=None,
-               timeout=TIMEOUT):
+               timeout=TIMEOUT, host=None):
     """Return response text, or raise Gone / Transient.
 
     `want` is a predicate on the body.  A body that fails it is treated as a
@@ -185,25 +215,35 @@ def fetch_text(s, url, thr=None, tries=TRIES, want=None, resp_out=None,
     `resp_out` is a list that receives the winning response object, for callers
     that need response HEADERS (jobspresso's x-wp-totalpages) and not just the
     body.
+
+    `host`: the URL came out of a sitemap, so it must be https on this host,
+    redirects included; anything else is Gone without a request.
     """
     last = ""
     for attempt in range(tries):
         if thr:
             thr.wait()
         try:
-            r = s.get(url, timeout=timeout)
+            r = cc.get_on_host(s.get, url, host, timeout=timeout) if host \
+                else s.get(url, timeout=timeout)
         except requests.RequestException as e:
             last = type(e).__name__
             time.sleep(1.5 * (attempt + 1))
             continue
+        if r is None:
+            raise Gone("off-host")
         if r.status_code in (404, 410):
             raise Gone("HTTP %d" % r.status_code)
         if r.status_code in (429, 403, 503, 502, 500, 520, 522):
             last = "HTTP %d" % r.status_code
+            # The server's own Retry-After wins when it sends one (remote.io
+            # answers a burst with 503 + "Retry-After: 10").
+            ra = retry_after(r)
             if thr:
-                thr.back_off(20 if r.status_code == 429 else 8)
+                thr.back_off(ra or (20 if r.status_code == 429 else 8))
             else:
-                time.sleep(10 if r.status_code == 429 else 3)
+                time.sleep(ra or (15 * (attempt + 1) if r.status_code == 429
+                                  else 3))
             continue
         if r.status_code != 200:
             last = "HTTP %d" % r.status_code
@@ -613,6 +653,9 @@ def do_jobspresso(out, st):
 # ==========================================================================
 HT_ROOT = "https://hubstafftalent.net"
 HT_URL = HT_ROOT + "/search/jobs?page=%d"
+# 1.1 s between pages drew HTTP 429 at page 11 on 2026-08-20 and again on
+# 12-20 (10 pages in ~11 s).  ~57 pages at 4 s is under 4 min.
+HT_PACE = float(os.environ.get("SMALLREMOTE_HT_PACE") or 4.0)
 HT_HDRS = {
     # WITHOUT these two the host answers 200 with a 76 KB shell whose results
     # div is EMPTY.  They are the entire difference between 0 jobs and 710.
@@ -620,7 +663,13 @@ HT_HDRS = {
     "Accept": "text/javascript, application/javascript, */*; q=0.01",
     "Referer": HT_ROOT + "/search/jobs",
 }
-_HT_ENV = re.compile(r"\$\('#results'\)\.html\(\"(.*)\"\)\s*;?\s*$", re.S)
+# NOT end-anchored (2026-12-20).  Since ~2026-09-01 the XHR answer appends
+# `$('#heading').html(...)` and `$top_jobs_results.empty();` after the results
+# call, so the old `...\)\s*;?\s*$` form matched nothing and every run died on
+# "unrecognised envelope".  The string body is matched escape-aware, so the
+# capture ends at the closing quote of THIS call, not at the last `")` on the
+# page.
+_HT_ENV = re.compile(r"\$\('#results'\)\.html\(\"((?:[^\"\\]|\\.)*)\"\)", re.S)
 
 
 def js_unescape(s):
@@ -804,7 +853,7 @@ def do_hubstaff(out, st):
         if total and n >= total:
             break
         page += 1
-        time.sleep(1.1)
+        time.sleep(HT_PACE)
     s.close()
     print("  hubstafftalent: %d rows over %d pages (site total %s)"
           % (n, page, total), flush=True)
@@ -819,12 +868,14 @@ def sitemap_locs(s, url):
         s, url,
         # /sitemap_index.xml and friends answer 200 with an SPA shell on both
         # hosts — require real XML, not a status code.
-        want=lambda b, r: "<urlset" in b[:2000] or "<sitemapindex" in b[:2000])
+        want=lambda b, r: "<urlset" in b[:2000] or "<sitemapindex" in b[:2000],
+        host=urlsplit(url).hostname)
     return re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", body)
 
 
-def crawl_pages(name, urls, parse, out, st, rps=4.0, workers=4):
-    """Fetch each job page, parse it, write rows; resumable via state."""
+def crawl_pages(name, urls, parse, out, st, rps=4.0, workers=4, host=None):
+    """Fetch each job page, parse it, write rows; resumable via state.
+    `host`: the one site the sitemap's URLs may point at."""
     entry = st.setdefault(name, {})
     done = set(entry.get("done") or [])
     todo = [u for u in urls if u not in done]
@@ -841,7 +892,8 @@ def crawl_pages(name, urls, parse, out, st, rps=4.0, workers=4):
             sess.s = new_session({"Accept": "text/html,application/xhtml+xml"})
         try:
             body = fetch_text(sess.s, u, thr=thr,
-                              want=lambda b, r: len(b) > 500)
+                              want=lambda b, r: len(b) > 500,
+                              host=host)
         except Gone:
             return u, "gone", None
         except Transient:
@@ -935,66 +987,337 @@ def do_dynamite(out, st):
     if not locs:
         raise RuntimeError("dynamitejobs: no job URLs in either sitemap")
     n, fail = crawl_pages("dynamitejobs", sorted(locs), dj_parse, out, st,
+                          host=urlsplit(DJ_ROOT).hostname,
                           rps=3.5, workers=4)
     return n
 
 
 # ==========================================================================
-# 4. remoteio
+# 4. remoteio -- active-jobs sitemap -> per-job <title>/meta, incremental
 # ==========================================================================
+# Rebuilt 2026-12-20.  Two upstream changes killed this source on ~2026-09-01
+# (last good run 08-25, 3,145 rows):
+#  * the sitemap index stopped listing sitemap-jobs-N.xml.  Job URLs now sit
+#    in sitemap-active-jobs.xml (8,632 on 12-20) beside
+#    sitemap-expired-jobs-N.xml, which is never read;
+#  * job pages became a client-rendered shell with NO ld+json.  The server
+#    HTML still carries the meta description "Apply for the <Title> position
+#    at <Co>. Salary range: $a–$b/year. Remote position available in <place>.
+#    Explore verified remote jobs on Remote.io." -- the parse source -- and
+#    <title> "<Title> at <Co> (<$a–$b> | Remote in <place>) | Remote.io", the
+#    fallback.
+# /api/v2/jobs/<id> is Allowed by robots.txt but answers 403
+# {"code":"turnstile_required"}: a bot wall.  NEVER call it.
+#
+# INCREMENTAL.  RIO_CACHE holds one entry per listed job URL: the sitemap
+# <lastmod> it was fetched at, the parsed row, first_seen and posted.  A pass
+# reads robots.txt and the active sitemap, drops entries whose URL left the
+# sitemap (that is the delisting signal), fetches only URLs that are new or
+# whose lastmod moved -- newest first, at most RIO_BUDGET pages -- and then
+# emits a row for EVERY listed URL it holds a parsed row for.  ~270 jobs a day
+# are new at the source, so after the first fill (about six passes at the
+# default budget) a pass costs a few hundred pages.  It runs every pass
+# (EVERY_PASS), not on the weekly watermark, so delisted rows leave nightly.
+#
+# posted: the pages carry no posting date.  The active sitemap's lastmods span
+# exactly 30 days and climb with the job id, so lastmod is the listed /
+# refreshed date.  `posted` is the lastmod at first sight (never later than
+# first_seen) and is not moved by a later lastmod change.
 RIO_ROOT = "https://remote.io"
+RIO_HOST = "remote.io"
+RIO_CACHE = os.path.join(BASE, "smallremote_remoteio_cache.json")
+RIO_BUDGET = int(os.environ.get("SMALLREMOTE_RIO_BUDGET") or 1500)
+# Measured 2026-12-20: remote.io answers some requests at any pace with
+# 503 + "Retry-After: 10" (3 of 24 at 3 rps, 2 of 45 at 1.5 rps).  At 3 rps
+# with the default throttle, each 503 widened the gap by 1.4x, and 40 clean
+# answers in a row (rare at that 503 rate) were needed to narrow it again, so
+# the gap ratcheted to the 3 s cap: 500 pages in 35 min.  Now 1.5 rps, and the
+# gap never widens past 1 s; the 10 s pauses the server asks for still apply.
+RIO_RPS = 1.5
+RIO_WORKERS = 2
+RIO_MAX_GAP = 1.0
+# A robots/sitemap failure re-emits the last good listing for this many days
+# (then raises), so one blip does not pull ~8k rows out of the build.
+RIO_GRACE_DAYS = 3
+# Bump when rio_parse changes: entries that parsed to nothing are re-fetched.
+RIO_PARSE_V = 1
+_RIO_ACTIVE = re.compile(r"/sitemap-active-jobs(?:-\d+)?\.xml$")
+_RIO_URL = re.compile(r"<url>(.*?)</url>", re.S)
+_RIO_LOC = re.compile(r"<loc>\s*([^<\s]+)\s*</loc>")
+_RIO_LASTMOD = re.compile(r"<lastmod>\s*(\d{4}-\d{2}-\d{2})")
+_RIO_TITLE = re.compile(r"<title>(.*?)</title>", re.S | re.I)
+_RIO_DESC = re.compile(r'<meta\s+name="description"\s+content="([^"]*)"', re.I)
+_RIO_D = re.compile(
+    r"^Apply for the (?P<title>.+?) position at (?P<co>.+?)\.\s+"
+    r"(?:Salary range: (?P<sal>.+?)\.\s+)?"
+    r"(?P<mode>Remote|Hybrid|On-?site) position"
+    r"(?: available in (?P<geo>.+?))?\.\s+Explore verified", re.S | re.I)
+_RIO_T = re.compile(r"^(?P<title>.+) at (?P<co>.+?)"
+                    r"(?:\s+\((?P<paren>[^()]*)\))?$", re.S)
+_RIO_MONEY = re.compile(
+    r"([$£€])\s*([\d,]+(?:\.\d+)?)\s*([kKmM])?"
+    r"(?:\s*[–—-]\s*[$£€]?\s*([\d,]+(?:\.\d+)?)\s*([kKmM])?)?"
+    r"(?:\s*/\s*([A-Za-z]+))?")
+_RIO_KNOWN = set(_COUNTRY_ALIAS.values()) | set(_ISO2.values())
 
 
-def rio_parse(url, ld):
-    org = ld.get("hiringOrganization") or {}
-    names = alr_names(ld.get("applicantLocationRequirements"))
-    tele = str(ld.get("jobLocationType") or "").upper() == "TELECOMMUTE"
-    jl = ld.get("jobLocation")
-    jl = jl[0] if isinstance(jl, list) and jl else (jl if isinstance(jl, dict)
-                                                    else {})
-    addr = (jl.get("address") or {}) if isinstance(jl, dict) else {}
-    # addressCountry is an ISO-3166 alpha-2 code here ("CA", "US"); expand the
-    # ones that matter so `country` is comparable with the rest of the corpus,
-    # and leave an unknown code alone rather than inventing a name.
-    ac = clean(addr.get("addressCountry"))
-    country = one_country(names) or _ISO2.get(ac.upper(), ac)
+def rio_money(txt):
+    """'$109k–$171k/year' -> (min, max, currency, period)."""
+    m = _RIO_MONEY.search(txt or "")
+    if not m:
+        return "", "", "", ""
+
+    def val(n, k):
+        try:
+            f = float(n.replace(",", ""))
+        except ValueError:
+            return ""
+        return num(f * {"k": 1e3, "m": 1e6}.get((k or "").lower(), 1))
+    return (val(m.group(2), m.group(3)),
+            val(m.group(4), m.group(5)) if m.group(4) else "",
+            _CUR.get(m.group(1), ""), period(m.group(6)))
+
+
+def rio_geo(text, remote=True):
+    """(location, country) from the text after "position available in".
+
+    `country` only when the text names exactly ONE recognised country -- the
+    one_country rule.  A city ("New York City", "Sydney") or a region
+    ("EMEA") stays in the location text, where ma_remote_build's us_basis
+    reads it (a US state name admits, a foreign place finds no US evidence),
+    and never lands in `country`, where any unknown name reads as FOREIGN.
+    "US & CA" style lists expand their codes: "Remote (United States,
+    Canada)" -- multi-country, so country stays blank and us_basis admits on
+    the explicit "United States".
+    """
+    t = clean(text)
+    if not t:
+        return ("Remote" if remote else ""), ""
+    names = []
+    for p in re.split(r"\s*[&;|/]\s*", t):
+        p = p.strip()
+        # A comma list made only of countries ("US, US, United States", seen
+        # live 2026-12-20) is a list; any other comma ("Toronto, ON",
+        # "Austin, TX") belongs to one place.
+        sub = [x.strip() for x in p.split(",") if x.strip()]
+        for x in (sub if len(sub) > 1 and all(map(_rio_country, sub))
+                  else [p] if p else []):
+            x = _rio_country(x) or x
+            if x not in names:
+                names.append(x)
+    country = names[0] if len(names) == 1 and names[0] in _RIO_KNOWN else ""
+    return (loc_text(names) if remote else ", ".join(names)), country
+
+
+def _rio_country(p):
+    """Canonical name when `p` is a country (ISO-2 code, alias or name)."""
+    if len(p) == 2 and p.upper() in _ISO2:
+        return _ISO2[p.upper()]
+    n = _COUNTRY_ALIAS.get(p.lower(), p)
+    return n if n in _RIO_KNOWN else ""
+
+
+def rio_parse(url, body):
+    """One remote.io job page -> row (posted left blank), or None."""
+    d = _RIO_DESC.search(body or "")
+    m = _RIO_D.search(html.unescape(d.group(1)).strip()) if d else None
+    if m:
+        title, co = clean(m.group("title")), clean(m.group("co"))
+        sal, mode = clean(m.group("sal")), clean(m.group("mode")).lower()
+        geo = clean(m.group("geo"))
+    else:
+        t = _RIO_TITLE.search(body or "")
+        raw = re.sub(r"\s*\|\s*Remote\.io\s*$", "", clean(t.group(1))) \
+            if t else ""
+        tm = _RIO_T.match(raw)
+        if not tm:
+            return None
+        title, co = clean(tm.group("title")), clean(tm.group("co"))
+        paren = clean(tm.group("paren"))
+        sal = paren if _RIO_MONEY.search(paren) else ""
+        geo = paren[10:] if paren.lower().startswith("remote in ") else ""
+        mode = "remote"
+    if not title or not co:
+        return None
+    remote = mode == "remote"
+    loc, country = rio_geo(geo, remote)
+    lo, hi, cur, per = rio_money(sal)
     tail = url.rstrip("/").rsplit("/", 1)[-1]
     jid = tail.rsplit("-", 1)[-1]
     return cc.row(
         source="remoteio", source_type="remote_board",
-        company=clean(org.get("name")), title=clean(ld.get("title")),
-        employment_type=cc.classify_any(
-            str(ld.get("employmentType") or "").replace("_", " "),
-            clean(ld.get("title"))),
-        work_mode="Remote" if tele else "", remote=tele,
-        location=loc_text(names) if names else "Remote",
-        city=clean(addr.get("addressLocality")),
-        state=clean(addr.get("addressRegion")),
-        country=country,
-        posted=cc.ymd(iso=ld.get("datePosted")),
-        apply_url=url,                      # directApply:true — no employer URL
+        company=co, title=title,
+        employment_type=cc.classify_any("", title),
+        work_mode="Remote" if remote else (
+            "Hybrid" if mode == "hybrid" else "On-site"),
+        remote=remote, location=loc, country=country,
+        salary_min=lo, salary_max=hi, salary_currency=cur, salary_period=per,
+        apply_url=url,                      # applied on remote.io itself
         job_id=jid if jid.isdigit() else tail,
         board="remoteio", board_url=RIO_ROOT + "/remote-jobs")
 
 
-def do_remoteio(out, st):
-    s = new_session({"Accept": "application/xml,text/xml,*/*"})
+def rio_load_cache():
+    try:
+        with open(RIO_CACHE, encoding="utf-8") as f:
+            c = json.load(f)
+        if isinstance(c, dict) and isinstance(c.get("jobs"), dict):
+            if c.get("parse_v") != RIO_PARSE_V:
+                c["jobs"] = {u: e for u, e in c["jobs"].items()
+                             if e.get("row") or e.get("kind") == "gone"}
+                c["parse_v"] = RIO_PARSE_V
+            return c
+    except (OSError, ValueError):
+        pass
+    return {"jobs": {}, "parse_v": RIO_PARSE_V}
+
+
+def rio_save_cache(c):
+    tmp = RIO_CACHE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(c, f, separators=(",", ":"))
+    os.replace(tmp, RIO_CACHE)
+
+
+def rio_listing(s):
+    """{job url: lastmod} off every active-jobs sitemap, robots.txt obeyed."""
+    try:
+        allowed = cc.robots_checker(fetch_text(
+            s, RIO_ROOT + "/robots.txt",
+            want=lambda b, r: "user-agent" in b.lower(), host=RIO_HOST))
+    except Gone:                             # RFC 9309: no robots.txt, no rules
+        allowed = (lambda p: True)
+    if not allowed("/sitemap.xml"):
+        raise RuntimeError("remoteio: robots.txt disallows /sitemap.xml")
     maps = [u for u in sitemap_locs(s, RIO_ROOT + "/sitemap.xml")
-            if re.search(r"sitemap-jobs-\d+\.xml$", u)]
-    locs = set()
+            if _RIO_ACTIVE.search(u)]
+    if not maps:
+        raise RuntimeError("remoteio: sitemap index lists no "
+                           "sitemap-active-jobs*.xml")
+    listed, barred = {}, 0
     for m in sorted(maps):
+        body = fetch_text(s, m, want=lambda b, r: "<urlset" in b[:2000],
+                          host=RIO_HOST)
+        got = 0
+        for blk in _RIO_URL.findall(body):
+            lm = _RIO_LOC.search(blk)
+            u = lm.group(1) if lm else ""
+            if "/remote-jobs/" not in u or urlsplit(u).hostname not in (
+                    RIO_HOST, "www." + RIO_HOST):
+                continue
+            if not allowed(urlsplit(u).path):
+                barred += 1
+                continue
+            mod = _RIO_LASTMOD.search(blk)
+            listed[u] = mod.group(1) if mod else ""
+            got += 1
+        print("    %s -> %d" % (m.rsplit("/", 1)[-1], got), flush=True)
+    if not listed:
+        raise RuntimeError("remoteio: active sitemaps carried no fetchable "
+                           "job URLs (%d disallowed by robots.txt)" % barred)
+    return listed
+
+
+def rio_emit(out, jobs, urls):
+    n = 0
+    for u in urls:
+        e = jobs.get(u) or {}
+        if e.get("row"):
+            r = dict(e["row"])
+            r["posted"] = e.get("posted") or ""
+            out.write(r)
+            n += 1
+    return n
+
+
+def do_remoteio(out, st):
+    today = TODAY.strftime("%Y-%m-%d")
+    cache = rio_load_cache()
+    jobs = cache["jobs"]
+    s = new_session({"Accept": "application/xml,text/xml,*/*"})
+    try:
+        listed = rio_listing(s)
+    except (Transient, Gone, RuntimeError) as e:
+        lo = cache.get("listed_on") or ""
         try:
-            got = [u for u in sitemap_locs(s, m) if "/remote-jobs/" in u]
-        except (Transient, Gone) as e:
-            print("    ! remoteio sitemap %s: %s" % (m, e), flush=True)
-            continue
-        print("    %s -> %d" % (m.rsplit("/", 1)[-1], len(got)), flush=True)
-        locs |= set(got)
-    s.close()
-    if not locs:
-        raise RuntimeError("remoteio: job sitemaps carried no job URLs")
-    n, fail = crawl_pages("remoteio", sorted(locs), rio_parse, out, st,
-                          rps=5.0, workers=5)
+            age = (TODAY - datetime.strptime(lo, "%Y-%m-%d").date()).days
+        except ValueError:
+            age = None
+        n = rio_emit(out, jobs, list(jobs)) \
+            if age is not None and age <= RIO_GRACE_DAYS else 0
+        raise RuntimeError("remoteio listing failed (%s: %s); re-emitted %d "
+                           "cached row(s) listed %s"
+                           % (type(e).__name__, e, n, lo or "never"))
+    finally:
+        s.close()
+    delisted = [u for u in jobs if u not in listed]
+    for u in delisted:
+        del jobs[u]
+    cache["listed_on"] = today
+    newest = (lambda u: (listed[u], u))
+    new = sorted((u for u in listed if u not in jobs), key=newest,
+                 reverse=True)
+    changed = sorted((u for u in listed if u in jobs and listed[u]
+                      and jobs[u].get("lastmod") != listed[u]),
+                     key=newest, reverse=True)
+    budget = min(RIO_BUDGET, LIMIT) if LIMIT else RIO_BUDGET
+    todo = (new + changed)[:budget]
+    print("    remoteio: %d listed, %d delisted since last pass, %d new + %d "
+          "changed, fetching %d (budget %d)"
+          % (len(listed), len(delisted), len(new), len(changed), len(todo),
+             budget), flush=True)
+    thr = Throttle(RIO_RPS, max_gap=RIO_MAX_GAP)
+    sess = threading.local()
+    counts = {"ok": 0, "nometa": 0, "gone": 0, "fail": 0, "later": 0}
+
+    def worker(u):
+        if run_left() <= 0:                 # time box spent: next pass
+            return u, "later", None
+        if not getattr(sess, "s", None):
+            sess.s = new_session({"Accept": "text/html,application/xhtml+xml"})
+        try:
+            body = fetch_text(sess.s, u, thr=thr,
+                              want=lambda b, r: len(b) > 500,
+                              host=RIO_HOST)
+        except Gone:
+            return u, "gone", None
+        except Transient:
+            return u, "fail", None
+        try:
+            row = rio_parse(u, body)
+        except Exception as e:                       # noqa: BLE001
+            print("    ! remoteio parse %s: %s" % (u, e), flush=True)
+            return u, "fail", None
+        return u, ("ok" if row else "nometa"), row
+
+    with cf.ThreadPoolExecutor(max_workers=RIO_WORKERS) as ex:
+        for i, (u, kind, row) in enumerate(ex.map(worker, todo), 1):
+            counts[kind] += 1
+            if kind not in ("fail", "later"):   # both retried next pass
+                old = jobs.get(u) or {}
+                lm = listed.get(u) or ""
+                jobs[u] = {"lastmod": lm, "kind": kind, "row": row,
+                           "first_seen": old.get("first_seen") or today,
+                           "posted": old.get("posted")
+                           or min(x for x in (lm, today) if x)}
+            if i % 250 == 0 and kind != "later":
+                rio_save_cache(cache)
+                print("      remoteio %d/%d ok=%d fail=%d"
+                      % (i, len(todo), counts["ok"], counts["fail"]),
+                      flush=True)
+    rio_save_cache(cache)
+    n = rio_emit(out, jobs, listed)
+    print("  remoteio: %d rows (%d listed; fetched %d: %d parsed, %d no "
+          "title/meta, %d gone, %d transient left to retry, %d left for the "
+          "next pass by the %g-min time box; %d not yet fetched)"
+          % (n, len(listed), len(todo) - counts["later"], counts["ok"],
+             counts["nometa"], counts["gone"], counts["fail"],
+             counts["later"], RUN_BUDGET_MIN,
+             sum(1 for u in listed if u not in jobs)), flush=True)
+    if counts["ok"] == 0 and counts["nometa"] >= 20:
+        raise RuntimeError("remoteio: 0 of %d fetched pages parsed -- page "
+                           "format changed? (%d cached rows still emitted)"
+                           % (counts["nometa"], n))
     return n
 
 
@@ -1054,10 +1377,18 @@ def do_justremote(out, st):
 
 
 # ==========================================================================
-def stale_reason(ent):
+# Incremental adapters run EVERY pass (2026-12-20): a pass costs only the new
+# and changed pages, and skipping one would carry its rows forward for up to
+# MAX_AGE_DAYS without checking them against the live sitemap.
+EVERY_PASS = {"remoteio"}
+
+
+def stale_reason(ent, name=""):
     """None if this source's banked crawl is still good, else why it re-runs."""
     if FORCE:
         return "SMALLREMOTE_FORCE=1"
+    if name in EVERY_PASS:
+        return "incremental: runs every pass"
     if ent.get("status") != "done":
         return "status=%s" % (ent.get("status") or "new")
     at = ent.get("at")
@@ -1105,6 +1436,24 @@ def carry_forward(run_now):
     return kept, dropped
 
 
+# QUARANTINED, 2026-11-10: both changed format upstream on ~2026-09-01 (last
+# good run 08-25: hubstafftalent 650 rows, remoteio 3,145) and failed every
+# run since, so this step's exit 1 carried no news.  Skipped except on the
+# weekly probe day (Monday UTC, or SMALLREMOTE_PROBE_QUARANTINE=1), when a
+# failure is not counted and a success prints BACK UP.
+#
+# Both left quarantine 2026-12-20: hubstafftalent's _HT_ENV no longer
+# end-anchors, and remoteio reads sitemap-active-jobs.xml + the page meta
+# (smallremote_selftest.py replays saved 2026-12-20 pages of each).  The
+# mechanism stays for the next upstream break.
+QUARANTINE = {}
+
+
+def _probe_quarantine():
+    return (datetime.now(timezone.utc).weekday() == 0
+            or os.environ.get("SMALLREMOTE_PROBE_QUARANTINE") == "1")
+
+
 SOURCES = {
     "jobspresso": do_jobspresso,
     "hubstafftalent": do_hubstaff,
@@ -1126,11 +1475,15 @@ def main():
     # which sources are about to be replaced, and a skipped source must keep the
     # rows it banked earlier rather than losing them to a blanket truncate.
     run_now, skipped = [], []
+    probe = _probe_quarantine()
     for name in SOURCES:
         if only and name not in only:
             skipped.append((name, "not in SMALLREMOTE_ONLY"))
             continue
-        why = stale_reason(st.setdefault(name, {}))
+        if name in QUARANTINE and not probe and not only:
+            skipped.append((name, "quarantined: " + QUARANTINE[name]))
+            continue
+        why = stale_reason(st.setdefault(name, {}), name)
         if why is None:
             ent = st[name]
             skipped.append((name, "done (%s rows on %s), under %g days"
@@ -1164,8 +1517,12 @@ def main():
                   flush=True)
             ent["status"] = "failed"
             ent["error"] = str(e)[:200]
-            bad.append(name)
+            if name not in QUARANTINE:
+                bad.append(name)
         else:
+            if name in QUARANTINE:
+                print("  !! %s: BACK UP (%d rows) -- remove it from QUARANTINE"
+                      % (name, n), flush=True)
             ent["status"] = "done"
             ent["rows"] = n
             ent["at"] = TODAY.strftime("%Y-%m-%d")

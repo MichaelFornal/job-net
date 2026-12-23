@@ -141,8 +141,10 @@ APEXES = [
     Apex("bamboohr", "bamboohr", "*.bamboohr.com/*",
          "com,bamboohr,", "host", budget=36,
          extra_junk=("careers", "list")),                           # 299
+    # "na" / "au" are teamtailor's data-region labels (acme.na.teamtailor.com),
+    # never a tenant on their own -- junk for this apex only, not in JUNK.
     Apex("teamtailor", "teamtailor", "*.teamtailor.com/*",
-         "com,teamtailor,", "host", extra_junk=("companies",)),     # 190
+         "com,teamtailor,", "host", extra_junk=("companies", "na", "au")),   # 190
     Apex("smartrecruiters-jobs", "smartrecruiters",
          "jobs.smartrecruiters.com/*", "com,smartrecruiters,jobs)/", "path",
          budget=36,
@@ -245,7 +247,12 @@ def slug_of(apex, urlkey):
     rest = urlkey[len(apex.prefix):]
     if apex.mode == "host":
         # "acme,careers)/path" -> "acme"  (label adjacent to the apex)
-        seg = rest.split(")", 1)[0].split(",")[0]
+        labels = rest.split(")", 1)[0].split(",")
+        seg = labels[0]
+        # Teamtailor data regions: acme.na.teamtailor.com is SURT
+        # "com,teamtailor,na,acme" -- the label next to the apex is the region.
+        if apex.family == "teamtailor" and seg in ("na", "au") and len(labels) > 1:
+            seg = "%s.%s" % (labels[1], seg) if labels[1] else seg
     else:
         path = rest.split("?", 1)[0]
         parts = [x for x in path.split("/") if x]

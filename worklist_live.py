@@ -68,7 +68,6 @@ SHELL_FLOOR = (("ashbyhq", 12_000, "ashby"), ("myworkdayjobs", 10_000, "workday"
 
 def probe(url):
     """-> (state, detail). state in {live, dead, unknown, blocked}."""
-    low = url.lower()
     req = urllib.request.Request(url, headers={"User-Agent": UA,
                                                "Accept": "text/html,*/*"})
     try:
@@ -77,18 +76,45 @@ def probe(url):
             body = r.read(400_000)
             code = r.getcode()
     except urllib.error.HTTPError as e:
-        if e.code in (404, 410):
-            return "dead", f"HTTP {e.code}"
-        # rippling retires a posting by redirecting it away; urllib surfaces the 308
-        # because the Location is not followed to a readable page.
-        if e.code == 308 and "rippling" in low:
-            return "dead", "HTTP 308 (posting withdrawn)"
-        # Not a verdict about the job -- a verdict about our access to it.
-        if e.code in (403, 429):
-            return "blocked", f"HTTP {e.code} (cannot be checked from here)"
-        return "unknown", f"HTTP {e.code}"
+        return classify_detail(url, e.code, url, b"", [])
     except Exception as e:                                   # DNS, TLS, timeout
         return "unknown", type(e).__name__
+    return classify_detail(url, code, final, body, [])
+
+
+def classify(url, status, final_url, body, history):
+    """The per-ATS verdict on one fetched page: "live"|"dead"|"unknown"|"blocked".
+
+    url        the URL asked for (the ATS is recognised from it)
+    status     the final HTTP status; 0/None when nothing answered
+    final_url  the URL after redirects
+    body       the page bytes (b"" for an error status)
+    history    the redirect hops before final_url, each (status, url) or a bare status;
+               [] when the fetcher cannot report them (probe() above)
+
+    feed_probe.py classifies with this; probe() is the same rules over urllib.
+    """
+    return classify_detail(url, status, final_url, body, history)[0]
+
+
+def classify_detail(url, status, final_url, body, history=()):
+    """classify() -> (state, detail)."""
+    low = (url or "").lower()
+    hops = [h[0] if isinstance(h, (tuple, list)) else h for h in (history or ())]
+    if status in (404, 410):
+        return "dead", f"HTTP {status}"
+    # rippling retires a posting by redirecting it away; urllib surfaces the 308
+    # because the Location is not followed to a readable page.  A fetcher that does
+    # follow it (urllib on Python >= 3.11) reports the hop in `history`.
+    if "rippling" in low and (status == 308 or 308 in hops):
+        return "dead", "HTTP 308 (posting withdrawn)"
+    # Not a verdict about the job -- a verdict about our access to it.
+    if status in (403, 429):
+        return "blocked", f"HTTP {status} (cannot be checked from here)"
+    if not status or not 200 <= status < 300:
+        return "unknown", f"HTTP {status}" if status else "no response"
+    final = final_url or url
+    body = body or b""
 
     n = len(body)
 
@@ -104,7 +130,7 @@ def probe(url):
             return "live", f"{n//1000} KB"
     if DEAD_TEXT.search(visible_text(body)):
         return "dead", "page says the posting is closed"
-    if code == 200 and n < 2_000:
+    if status == 200 and n < 2_000:
         return "unknown", f"tiny body ({n} B)"
     return "live", f"{n//1000} KB"
 

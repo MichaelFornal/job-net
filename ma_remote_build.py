@@ -41,6 +41,9 @@ import startup_boards as sb
 import startup_build as sbd
 from ai_ma_remote import band_of, tier_of
 from remote_us_classify import us_basis
+from us_geo import ISO2_COLLIDE, has_remote_word
+import geo_infer
+import company_alias
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SNAP = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -61,6 +64,15 @@ POSTED_SINCE = "" if "--all-dates" in sys.argv else _argval("--since", "")
 WORLDWIDE = "--worldwide-remote" in sys.argv
 DEDUPE = "--no-dedupe" not in sys.argv
 STRICT = "--strict-us" in sys.argv
+# --out-dir / --no-xlsx (2026-11-10): replay the build into a scratch directory
+# without touching the MA_US_Remote_<date>.csv that triage_load picks up.
+OUT_DIR = _argval("--out-dir", "") or None
+NO_XLSX = "--no-xlsx" in sys.argv
+# --master PATH / --max-rows N (2026-11-18): read a master other than BASE's
+# (a worktree replaying the main tree's master) and stop after N data rows
+# (smoke runs).  Both default to the nightly behaviour.
+MASTER = _argval("--master", "") or MASTER
+MAX_ROWS = int(_argval("--max-rows", "0") or 0)
 
 # A remote row with a BLANK `country` fails us_basis() on absent evidence, not
 # on foreign evidence, and the strict rule dropped every one of them: 23,873
@@ -82,6 +94,30 @@ STRICT = "--strict-us" in sys.argv
 # restores the old behaviour.
 INFERRED_BASIS = "inferred (company/USD)"
 
+# TWO WIDENINGS WERE TRIED AGAINST THIS RULE ON 2026-08-25 AND BOTH WERE
+# REJECTED BY MEASUREMENT.  Recorded here because both look obviously right on
+# paper and the whole point of the numbers is to stop them being re-attempted.
+#
+#   1. Board-level US evidence — "admit a blank-country remote row if its board
+#      carries US-located rows elsewhere, and the board is single-employer".
+#      Rescues EXACTLY ZERO rows.  On a single-employer board every row shares
+#      one company string, so `us_co` has already admitted everything the board
+#      test could reach; it is not a weaker version of the company rule, it is
+#      the same rule spelled differently.  (Scoping it to single-employer
+#      boards is not optional either: getro boards carry up to 2,419 distinct
+#      companies and himalayas is ONE board with 1,588.)
+#
+#   2. Dropping the us_plausible_location allowlist.  Of the 75,025 candidates
+#      this rule rejects, 71,144 are rejected because the location NAMES A
+#      FOREIGN COUNTRY — Canada 3,717, India 3,222, United Kingdom 3,188,
+#      Germany 2,952, Philippines 2,295.  Only 3,881 are rejected for want of
+#      evidence, and those skew to nofluffjobs (903, Poland), web3career (275)
+#      and getonbrd (133, LatAm).  Widening re-imports precisely the offshore
+#      population the allowlist replaced the blocklist to keep out.
+#
+# triage_gap.py reports the split as EXCL:not-us vs EXCL:us-plausible-no-evidence
+# so the 3,881 never again gets read as the 75,025.
+
 # Gig marketplaces republish one-off client projects with no employer and no
 # geography ("Remote / Online").  They have their own feed via contract_pool.py
 # and would otherwise dominate the inferred set.
@@ -90,23 +126,74 @@ GIG_SRC = {"freelancer", "upwork"}
 IDX = ajb.IDX
 CTX = ["bucket", "us_basis", "startup_tier", "startup_evidence",
        "ai_band", "ai_tier"]
-COLUMNS = CTX + ajb.COLUMNS
-WIDTHS = [12, 15, 14, 42, 26, 17] + ajb.WIDTHS
+# Optional tail columns, appended AFTER the master columns so every positional
+# index (IDX[...] + len(CTX)) is unchanged and readers of older CSVs that lack
+# them keep working (triage_load / triage_export read by header name).
+TAIL = ["n_reqs", "alt_locations", "alt_job_keys", "any_remote"]
+ALT_LOC_CAP, ALT_KEY_CAP = 6, 10
+COLUMNS = CTX + ajb.COLUMNS + TAIL
+WIDTHS = [12, 15, 14, 42, 26, 17] + ajb.WIDTHS + [8, 30, 30, 10]
 # Also the dedupe preference: this sort runs immediately before the
 # (company, title) dedupe below, so the lowest-ranked bucket is the copy that
 # survives when one job reaches us from two sources that disagree about where
-# it is.  South FL sits LAST so that adding it moved no existing row out of
+# it is -- among copies equally live and equally employer-direct, since
+# 2026-12-20 (sort_for_collapse).  South FL sits LAST so that adding it moved no existing row out of
 # Remote.  Measured cost of that choice on the 2026-08-12 master: 11,529
 # distinct South FL (company, title) keys, 703 of which also exist elsewhere —
 # but 574 of those collide with MA local, which outranks Remote anyway, so
 # ranking South FL ahead of Remote would have recovered only 129 rows.  Not
 # worth making the change stop being purely additive.
-BUCKET_RANK = {"MA local": 0, "Remote": 1, "South FL": 2}
+# Nearby ranks LAST, which is not cosmetic: the dedupe below sorts on this and
+# keeps the first copy, so a job reachable as both Remote and Nearby survives as
+# the Remote one.  Adding it anywhere else would silently re-bucket existing
+# rows, which is the opposite of the additive guarantee geo_of's Nearby leg is
+# built on.
+BUCKET_RANK = {"MA local": 0, "Remote": 1, "South FL": 2, "Nearby": 3}
+
+
+# A location that is ONLY a two-letter code which is also an ISO country code
+# ("MA", "CA", "DE" alone, blank country and state) proves the state no better
+# than the code itself: Morocco, Canada, Germany read the same.  geo_of still
+# buckets it, but on this weak basis (triage basis_weak=1, sorted behind proven).
+BARE_CODE_BASIS = "inferred (bare state code)"
+
+
+def _basis(country, state, loc, fallback=""):
+    """us_basis, demoted to BARE_CODE_BASIS when its only evidence is a bare
+    collide code in the location."""
+    b = us_basis(country, state, loc)
+    if b == "location" and loc.strip(" \t.,;()").upper() in ISO2_COLLIDE:
+        return BARE_CODE_BASIS
+    return b or fallback
+
+
+_US_ONLY = {"united states", "usa", "us", "u.s.", "united states of america"}
+_US_ONLY_NODOT = {p.replace(".", "") for p in _US_ONLY}
+
+
+def location_names_place(loc):
+    """True when `loc` names a place: not empty, no "remote", and not only a
+    US country name ("United States", "USA", "US", "U.S.", ';'-joined)."""
+    low = (loc or "").lower()
+    if "remote" in low:
+        return False
+    parts = [p.strip(" .,") if p.strip() not in ("U.S.", "u.s.") else p.strip()
+             for p in low.split(";")]
+    return any(p and p not in _US_ONLY for p in parts)
 
 
 def is_remote(r):
-    return (r[IDX["remote"]] == "True" or r[IDX["work_mode"]] == "Remote"
-            or "remote" in (r[IDX["location"]] or "").lower())
+    # An explicit Hybrid / On-site label beats the remote flag and the
+    # location text, but only when the location names a place: getro labels
+    # country-only / "Remote" rows unreliably.
+    if (r[IDX["work_mode"]] in ("Hybrid", "On-site")
+            and location_names_place(r[IDX["location"]])):
+        return False
+    # Case-insensitive (2026-12-20, geo-funnel F7): npo-idealist writes
+    # "remote" lowercase, often with a blank location -- 222 US rows missed.
+    return (r[IDX["remote"]] == "True"
+            or (r[IDX["work_mode"]] or "").strip().lower() == "remote"
+            or has_remote_word(r[IDX["location"]]))
 
 
 def geo_of(r):
@@ -145,17 +232,63 @@ def geo_of(r):
     state = r[IDX["state"]] or ""
     country = r[IDX["country"]] or ""
     if "MA" in ajb.regions_of(loc, state, country):
-        return "MA local", us_basis(country, state, loc) or "state"
+        return "MA local", _basis(country, state, loc, "state")
     if is_remote(r):
-        basis = us_basis(country, state, loc)
+        basis = _basis(country, state, loc)
         if basis:
             return "Remote", basis
         if WORLDWIDE:
             return "Remote", "(non-US)"
     if not is_remote(r) and "South FL" in ajb.regions_of(loc.split(";")[0],
                                                          state, country):
-        return "South FL", us_basis(country, state, loc) or "state"
+        return "South FL", _basis(country, state, loc, "state")
+    # Nearby New England — RI/NH/CT, the fourth market, and LAST for exactly the
+    # reason South FL is third: every row that bucketed MA local, Remote or
+    # South FL before this leg existed still does, so adding it is purely
+    # additive and no existing lane changes size.
+    #
+    # These rows were scored but unreachable.  score_features has weighted
+    # geo.nearby since it was written, while geo_of had no such bucket, so
+    # 14,297 corpus rows carried a proximity weight in a market triage could
+    # not admit them to.  Providence and southern NH are commutable from the
+    # example metro, so this is not a courtesy.
+    #
+    # Primary segment only, and `not is_remote`, both copied from the South FL
+    # leg rather than re-derived: a multi-state enterprise req enumerating
+    # Hartford among thirty cities is no more a Connecticut job than the
+    # Scholastic/Elevance/DoorDash reqs were Miami ones.
+    if not is_remote(r):
+        near = ajb.nearby_of(loc.split(";")[0], state, country)
+        if near:
+            return "Nearby", _basis(country, state, loc, "state")
+    # LOCATION IS ONLY THE COUNTRY, added 2026-11-10 as
+    # weak-basis Remote.  "United States" / "USA" / "US" with no state, no
+    # city and no remote flag had no branch at all: 33,574 master rows, 2,084
+    # of them target titles.  Many are remote-US reqs whose ATS only exports
+    # the country; some are on-site somewhere unstated.  So they come in as
+    # Remote with an INFERRED basis -- basis_weak=1 in triage, sorted behind
+    # every row with real US evidence -- and an explicit On-site/Hybrid label
+    # keeps a row out, since that one does say it is not remote.
+    #
+    # The test is "every ;-segment IS a US country name", not "names no
+    # place": location_names_place() is also False for anything containing
+    # "remote", and the first cut of this leg used it -- which swallowed every
+    # unproven "Remote" row (worldwide reqs the company-evidence second chance
+    # had correctly refused) and grew US remote by ~44k overnight.
+    if not STRICT and not is_remote(r) and _country_only(loc) \
+            and r[IDX["work_mode"]] not in ("On-site", "Hybrid") \
+            and ajb.us_or_blank_country(country) \
+            and not (state or "").strip():
+        return "Remote", "inferred-us-only-location"
     return None
+
+
+def _country_only(loc):
+    """True when every ';'-segment of `loc` is just a US country name."""
+    parts = [p.strip().strip(" .,").replace(".", "")
+             for p in (loc or "").lower().split(";")]
+    parts = [p for p in parts if p]
+    return bool(parts) and all(p in _US_ONLY_NODOT for p in parts)
 
 
 def infer_candidate(r):
@@ -167,7 +300,7 @@ def infer_candidate(r):
     if STRICT or WORLDWIDE:
         return False                      # nothing to infer: off, or already in
     if (r[IDX["country"]] or "").strip():
-        return False                      # a country IS stated — and it is not US
+        return False                      # F5 (R23): a literally blank country only; "Worldwide"/"Remote" garbage does not open the company/USD chance
     if r[IDX["source"]] in GIG_SRC:
         return False
     return is_remote(r)
@@ -190,8 +323,85 @@ _OK_TOK = {
     "opportunity", "location", "flexible",
     "us", "usa", "u.s", "u.s.", "united", "states", "america", "american",
     "nationwide", "national", "domestic",
+    # "Remote (North America)" / "Remote; North America", added 2026-11-10:
+    # 673 rows/run, 84 of them target titles (hightouch Solutions Engineer,
+    # Supabase Partner Solutions Architect - AI Builder).  A US resident is
+    # eligible for a North-America-remote req.  Safe for the same reason the
+    # state abbreviations are: the allowlist is CLOSED, so "North Macedonia"
+    # still fails on `macedonia`, and "North Carolina" is consumed whole as a
+    # phrase before tokenising.  "NOAM"/"NAMER" are the same region in sales-
+    # territory shorthand ("Remote - NOAM").
+    "north", "noam", "namer",
+    # US time zones, US regions and plain connective phrasing, added
+    # 2026-12-20 (geo-funnel F3): "US Only", "Remote in the US", "Remote - EST",
+    # "Pacific Time Zone", "East Coast", "Remote Eligible, US", "Remote -
+    # Northeast" all failed on one word.  Same closed-allowlist safety:
+    # "Middle East" still fails on `middle`, "Asia Pacific" on `asia`, "Gold
+    # Coast" on `gold`, "Central Europe" on `europe`.  "Central America" and
+    # the two-word English regions "North East" / "North West" are phrases
+    # every token of which passes, so _NON_US_PHRASE_RX refuses them before
+    # tokenising (US postings write "Northeast").  Not added: "pt"/"et"
+    # (Portugal/Ethiopia codes).
+    "only", "eligible", "the", "within", "est", "cst", "pst", "mst", "edt",
+    "cdt", "pdt", "mdt", "eastern", "central", "pacific", "mountain", "zone",
+    "zones", "timezone", "timezones", "coast", "east", "west", "northeast",
+    "northwest", "southeast", "southwest", "midwest",
 }
+_NON_US_PHRASE_RX = re.compile(r"\bcentral\s+america\b|\bnorth\s+(?:east|west)\b")
 _TOK = re.compile(r"[a-z0-9\.]+")
+
+# US STATES, added 2026-09-16.  The allowlist above says "remote" or "US" and
+# nothing else, which rejected a large population that states a US PLACE and is
+# therefore more certainly US than a bare "Remote" ever was: "New York, NY,
+# USA", "North Carolina, USA", "Remote - Texas", "Washington, DC, USA".
+# Measured on the 2026-09-16 master: 21,358 rows/run, of 268,555 blank-country
+# remote candidates.
+#
+# PHRASES ARE MATCHED AND CONSUMED BEFORE TOKENISING, and that is not tidiness.
+# The first version of this change simply added the state words to _OK_TOK, so
+# "New Mexico" contributed a bare `mexico` token -- which then admitted 1,467
+# rows located in MEXICO, plus "Georgia" the country and "North America".  That
+# is exactly the failure the docstring above warns about, reintroduced through
+# the back door.  Multi-word states are stripped as units first; `georgia` and
+# `mexico` are then deliberately ABSENT from SINGLE, because bare they are
+# countries and the state reading cannot be distinguished.
+#
+# The two-letter abbreviations are safe despite colliding with country codes
+# (ca/Canada, de/Germany, in/India) because the allowlist is CLOSED: every
+# token must pass, so "Toronto, CA" still fails on `toronto` and "Berlin, DE"
+# on `berlin`.  An abbreviation can only admit a string whose every other token
+# is already a remote-word or US-word.
+_US_PHRASES = ("district of columbia", "puerto rico", "new hampshire",
+               "new jersey", "new mexico", "new york", "north carolina",
+               "north dakota", "rhode island", "south carolina",
+               "south dakota", "west virginia")
+_US_PHRASE_RX = re.compile("|".join(r"\b%s\b" % p for p in _US_PHRASES))
+_US_SINGLE = {
+    "alabama", "alaska", "arizona", "arkansas", "california", "colorado",
+    "connecticut", "delaware", "florida", "hawaii", "idaho", "illinois",
+    "indiana", "iowa", "kansas", "kentucky", "louisiana", "maine", "maryland",
+    "massachusetts", "michigan", "minnesota", "mississippi", "missouri",
+    "montana", "nebraska", "nevada", "ohio", "oklahoma", "oregon",
+    "pennsylvania", "tennessee", "texas", "utah", "vermont", "virginia",
+    "washington", "wisconsin", "wyoming",
+}
+_US_ABBR = {
+    "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id",
+    "il", "in", "ia", "ks", "ky", "la", "me", "md", "ma", "mi", "mn", "ms",
+    "mo", "mt", "ne", "nv", "nh", "nj", "nm", "ny", "nc", "nd", "oh", "ok",
+    "or", "pa", "ri", "sc", "sd", "tn", "tx", "ut", "vt", "va", "wa", "wv",
+    "wi", "wy", "dc", "pr",
+}
+
+
+def _segment_ok(seg):
+    """One location segment: every token is a remote-word, US-word or US state."""
+    raw = seg.strip().lower()
+    if not _TOK.findall(raw) or _NON_US_PHRASE_RX.search(raw):
+        return False
+    rest = _US_PHRASE_RX.sub(" ", raw)
+    return all(t in _OK_TOK or t in _US_SINGLE or t in _US_ABBR
+               for t in _TOK.findall(rest))
 
 
 def us_plausible_location(loc):
@@ -206,10 +416,130 @@ def us_plausible_location(loc):
     low = loc.strip().lower()
     if not low:
         return True
-    if ";" in low:            # himalayas enumerating countries it hires from
-        return False
-    toks = _TOK.findall(low)
-    return bool(toks) and all(t in _OK_TOK for t in toks)
+    if ";" in low:
+        # himalayas enumerates the countries it hires from, semicolon-joined.
+        # Rejecting ANY semicolon was too blunt: "United States; Remote" alone
+        # is 6,715 rows/run and every segment of it is already US-plausible.
+        # Require all segments to pass instead -- "Canada; United States" still
+        # fails, on `canada`, which is the case the rule was written for.
+        parts = [p for p in low.split(";") if p.strip()]
+        return bool(parts) and all(_segment_ok(p) for p in parts)
+    return _segment_ok(low)
+
+
+def sort_for_collapse(out):
+    """Order classified rows (CTX + master row) so the copy the company|title
+    collapse keeps comes first: a LIVE copy before a delisted one, then
+    employer-direct before republisher, then bucket (MA before Remote ...),
+    then a PROVEN us_basis before an inferred one, then newest seen_on, then
+    newest posted.
+
+    Liveness and directness ahead of the bucket (2026-12-20, geo-funnel F2).
+    With the bucket first, a republisher's geo rewrite decided the survivor:
+    careerjet/builtin relabel a remote job "Massachusetts", MA outranks
+    Remote, so in 950 groups the is_agg=1 copy beat the employer's own Remote
+    posting (Toast "Senior Engineering Manager": careerjet "Massachusetts"
+    over getro "United States; Remote").  And delisted_on was never read, so
+    3,135 groups kept a delisted survivor while a live twin existed.  The
+    employer's copy is also the authoritative statement of where the job is.
+    Newest is by seen_on (the date a fetcher last listed the copy) before
+    posted: 2,603 survivors were last seen >14 days before a twin.
+
+    Employer-direct before republisher, added 2026-11-10.  Sorting newest
+    first alone let the republisher's copy win the company|title collapse:
+    its `posted` is its own crawl date, 1-3 days fresher than the employer's,
+    so in 18,295 groups a himalayas/jobgether/careerjet copy survived while the
+    employer's own posting was still listed -- and that survivor is is_agg=1,
+    which top50, fastapply and projects all exclude.  Same rule
+    triage_load.copy_rank applies to the other feeds (ebba99f); is_republished
+    is its one definition.
+
+    Proven before inferred (2026-11-18, M4): within one bucket and one
+    directness, a copy whose basis was read off the posting beats a fresher
+    copy whose basis was inferred (employer town, tenant default, bare code,
+    company/USD), so the survivor is not needlessly basis_weak."""
+    from republisher import is_republished
+    pi, ni = IDX["posted"] + len(CTX), IDX["seen_on"] + len(CTX)
+    di = IDX["delisted_on"] + len(CTX)
+    si, ai_, ji = (IDX["source"] + len(CTX), IDX["apply_url"] + len(CTX),
+                   IDX["job_url"] + len(CTX))
+    out.sort(key=lambda r: (r[ni] or "", r[pi] or ""), reverse=True)  # newest first
+    out.sort(key=lambda r: (bool(r[di]),
+                            is_republished(r[si] or "", r[ai_] or "", r[ji] or ""),
+                            BUCKET_RANK[r[0]],
+                            (r[1] or "").startswith("inferred")))
+    return out
+
+
+def collapse(out):
+    """(survivors, n_collapsed).  One job reached by two sources is two
+    job_keys but one job to look at.  company+title, not location: the Getro
+    and ATS copies of a row disagree about where it is.  Pure: the caller
+    runs sort_for_collapse first, so the survivor is the first copy of each
+    key -- the live, employer-direct, MA-preferring, proven, newest one.  A
+    blank company keys on job_key, so it never merges with anything.
+
+    What the merge drops is kept on the survivor as the TAIL columns:
+    n_reqs, alt_locations (distinct primary locations of the merged copies,
+    survivor's excluded, <= 6), alt_job_keys (<= 10) and any_remote ("1" when
+    any copy is remote).  A survivor whose basis is inferred borrows the
+    strongest proven basis among its twins as "<basis> (via twin)" (never
+    starts with "inferred", so basis_weak clears).  Per-group state exists
+    only for groups that actually merged."""
+    from remote_us_classify import BASIS_RANK
+    n_ctx = len(CTX)
+    ci, ti = IDX["company"] + n_ctx, IDX["title"] + n_ctx
+    li, ji = IDX["location"] + n_ctx, IDX["job_key"] + n_ctx
+
+    def primary(r):
+        return (r[li] or "").split(";")[0].strip()
+
+    seen, keep, n_dup = {}, [], 0
+    groups = {}          # keep index -> [n, locs, keys, any_remote, best]
+    for r in out:
+        co = company_alias.canon_key(r[ci])
+        # A blank company keys on the job (2026-12-20, F2): ("", title) merged
+        # 686 careerjet rows from different employers into one survivor.
+        # triage_load.ct_key refuses blank companies for the same reason.
+        k = ((co, " ".join((r[ti] or "").split()).casefold()) if co
+             else ("", "", r[ji]))
+        at = seen.get(k)
+        if at is None:
+            seen[k] = len(keep)
+            keep.append(r)
+            continue
+        n_dup += 1
+        g = groups.get(at)
+        if g is None:
+            sv = keep[at]
+            g = groups[at] = [1, [], [], is_remote(sv[n_ctx:]),
+                              None, primary(sv)]
+        g[0] += 1
+        loc = primary(r)
+        lk = loc.casefold()
+        if (loc and lk != g[5].casefold() and len(g[1]) < ALT_LOC_CAP
+                and all(lk != x.casefold() for x in g[1])):
+            g[1].append(loc)
+        if r[ji] and len(g[2]) < ALT_KEY_CAP:
+            g[2].append(r[ji])
+        if not g[3] and is_remote(r[n_ctx:]):
+            g[3] = True
+        bs = r[1] or ""
+        if (bs and not bs.startswith("inferred")
+                and r[0] == keep[at][0]):      # R5: same bucket only
+            rank = BASIS_RANK.get(bs, 99)
+            if g[4] is None or rank < g[4][0]:
+                g[4] = (rank, bs)
+    for i, r in enumerate(keep):
+        g = groups.get(i)
+        if g is None:
+            r.extend(["1", "", "", "1" if is_remote(r[n_ctx:]) else ""])
+            continue
+        if (r[1] or "").startswith("inferred") and g[4]:
+            r[1] = f"{g[4][1]} (via twin)"
+        r.extend([str(g[0]), "; ".join(g[1]), " ".join(g[2]),
+                  "1" if g[3] else ""])
+    return keep, n_dup
 
 
 def ai_of(r):
@@ -223,7 +553,7 @@ def ai_of(r):
 
 
 def startup_of(r, verdicts, co_all):
-    """(tier, evidence) or ("", "") — startup_build.py on a raw row."""
+    """(tier, evidence) or ("", "") — startup_build.py:483-559 on a raw row."""
     src = r[IDX["source"]]
     if src in sbd.EXCL_SRC:
         return "", ""
@@ -301,46 +631,85 @@ def main():
     # last row is read.  Deferring the candidates keeps this a ONE disk pass —
     # the same trick co_all already uses for the bulk-poster cap.
     maybe, us_co = [], set()
-    total = cut = 0
-    with open(MASTER, newline="", encoding="utf-8") as f:
-        r = csv.reader(f)
-        hdr_row = next(r)
-        ncols = ajb.check_header(hdr_row, MASTER)
-        ci, pi = IDX["company"], IDX["posted"]
-        si, li, yi = IDX["state"], IDX["location"], IDX["country"]
-        for row in r:
-            total += 1
-            # Against the HEADER's width, not the current schema's: a master
-            # written before an optional column was appended is one short of
-            # len(ajb.COLUMNS), and comparing to that would skip every row in
-            # the file rather than none.
-            if len(row) < ncols:
-                continue
-            co = (row[ci] or "").strip().lower()
-            if co:
-                co_all[co] = co_all.get(co, 0) + 1
-            if not STRICT and co and us_basis(row[yi] or "", row[si] or "",
-                                              row[li] or ""):
-                us_co.add(co)
-            g = geo_of(row)
+    EG = geo_infer.EmployerGeo(is_remote)
+    bare = geo_infer.BareSpool(EG)   # spooled to disk; see geo_infer
+    # try/finally: an exception anywhere in the pass or the resolve must not
+    # leave the spool (a temp dir of pickled rows, GBs on the full master) behind.
+    try:
+        total = cut = 0
+        with open(MASTER, newline="", encoding="utf-8") as f:
+            r = csv.reader(f)
+            hdr_row = next(r)
+            ncols = ajb.check_header(hdr_row, MASTER)
+            ci, pi = IDX["company"], IDX["posted"]
+            si, li, yi = IDX["state"], IDX["location"], IDX["country"]
+            for row in r:
+                if MAX_ROWS and total >= MAX_ROWS:
+                    break
+                total += 1
+                # Against the HEADER's width, not the current schema's: a master
+                # written before an optional column was appended is one short of
+                # len(ajb.COLUMNS), and comparing to that would skip every row in
+                # the file rather than none.
+                if len(row) < ncols:
+                    continue
+                co = (row[ci] or "").strip().lower()
+                if co:
+                    co_all[co] = co_all.get(co, 0) + 1
+                if not STRICT and co and us_basis(row[yi] or "", row[si] or "",
+                                                  row[li] or "") in ("country", "state", "location"):
+                    us_co.add(co)               # never worldwide-open / inferred (R23 F5)
+                EG.observe(row)
+                g = geo_of(row)
+                if not g:
+                    if infer_candidate(row):
+                        maybe.append(row)
+                    elif row[li] and not is_remote(row):
+                        bare.add(row)
+                    continue
+                if POSTED_SINCE:
+                    p = (row[pi] or "").strip()
+                    if p and p < POSTED_SINCE:
+                        cut += 1
+                        continue
+                hits.append((g, row))
+                if total % 500_000 == 0:
+                    print(f"  {total:,} rows, {len(hits):,} matched ...",
+                          flush=True)
+
+        # ---- employer-town / tenant-default state inference (geo_infer)
+        n_state = 0
+        for row, st, ibasis in bare.resolve():
+            r2 = list(row)
+            r2[IDX["state"]] = st
+            g = geo_of(r2)
             if not g:
-                if infer_candidate(row):
-                    maybe.append(row)
                 continue
             if POSTED_SINCE:
-                p = (row[pi] or "").strip()
+                p = (r2[IDX["posted"]] or "").strip()
                 if p and p < POSTED_SINCE:
                     cut += 1
                     continue
-            hits.append((g, row))
-            if total % 500_000 == 0:
-                print(f"  {total:,} rows, {len(hits):,} matched ...",
-                      flush=True)
+            hits.append(((g[0], ibasis), r2))
+            n_state += 1
+        print(f"  {n_state:,} state-inferred rows (employer town / tenant default) "
+              f"of {bare.n_seen:,} bare-town candidates", flush=True)
+    finally:
+        bare.close()
 
     # ---- the inferred-US second chance (see INFERRED_BASIS)
     if maybe:
-        added = 0
+        added = n_city = 0
         for row in maybe:
+            if EG.resolve_city(row):
+                if POSTED_SINCE:
+                    p = (row[IDX["posted"]] or "").strip()
+                    if p and p < POSTED_SINCE:
+                        cut += 1
+                        continue
+                hits.append((("Remote", "inferred (us city)"), row))
+                n_city += 1
+                continue
             if not us_plausible_location(row[IDX["location"]] or ""):
                 continue
             co = (row[IDX["company"]] or "").strip().lower()
@@ -356,7 +725,8 @@ def main():
             added += 1
         print(f"  {added:,} inferred-US rows admitted of {len(maybe):,} "
               f"blank-country remote candidates "
-              f"({len(us_co):,} companies proven US)", flush=True)
+              f"({len(us_co):,} companies proven US); "
+              f"{n_city:,} admitted by us-city gazetteer", flush=True)
     print(f"master {total:,} rows -> {len(hits):,} MA/US-remote/South-FL"
           + (f" ({cut:,} cut by --since {POSTED_SINCE})" if cut else ""),
           flush=True)
@@ -368,26 +738,13 @@ def main():
         band, atier = ai_of(row)
         out.append([bucket, basis, st, ev, band, atier] + row)
 
-    pi = IDX["posted"] + len(CTX)
-    out.sort(key=lambda r: (r[pi] or ""), reverse=True)     # newest first
-    out.sort(key=lambda r: BUCKET_RANK[r[0]])               # MA before Remote
-
     n_dup = 0
+    sort_for_collapse(out)
     if DEDUPE:
-        # One job reached by two sources is two job_keys but one job to look
-        # at.  company+title, not location: the Getro and ATS copies of a row
-        # disagree about where it is.  Sorted first, so the survivor is the
-        # newest MA-preferring copy.
-        seen, keep = set(), []
+        out, n_dup = collapse(out)
+    else:
         for r in out:
-            k = ((r[IDX["company"] + len(CTX)] or "").strip().lower(),
-                 (r[IDX["title"] + len(CTX)] or "").strip().lower())
-            if k in seen:
-                n_dup += 1
-                continue
-            seen.add(k)
-            keep.append(r)
-        out = keep
+            r.extend(["1", "", "", "1" if is_remote(r[len(CTX):]) else ""])
 
     n_ma = sum(1 for r in out if r[0] == "MA local")
     n_sfl = sum(1 for r in out if r[0] == "South FL")
@@ -403,12 +760,14 @@ def main():
           f"{n_both:,} both", flush=True)
 
     # ---- CSV
-    out_csv = os.path.join(BASE, f"MA_US_Remote_{SNAP}.csv")
+    out_csv = os.path.join(OUT_DIR or BASE, f"MA_US_Remote_{SNAP}.csv")
     with open(out_csv, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(COLUMNS)
         w.writerows(out)
     print(f"wrote {out_csv}", flush=True)
+    if NO_XLSX:
+        return
 
     # ---- workbook
     wb = Workbook(write_only=True)
@@ -497,7 +856,8 @@ def main():
                "carry a startup tier — they publish no company stage, "
                "headcount or board. They still appear here as jobs."])
 
-    sec("By bucket", {"MA local": n_ma, "Remote": n_rem, "South FL": n_sfl})
+    sec("By bucket", {"MA local": n_ma, "Remote": n_rem, "South FL": n_sfl,
+                      "Nearby": sum(1 for r in out if r[0] == "Nearby")})
     sec("By startup tier", tally(lambda r: r[2] or "(no startup evidence)"))
     sec("By AI band", tally(lambda r: r[4] or "(not an AI role)"))
     sec("By us_basis", tally(lambda r: r[1]))
@@ -507,7 +867,7 @@ def main():
         tally(lambda r: r[IDX["posted"] + len(CTX)]), 40)
     sec("Top 60 companies", tally(lambda r: r[IDX["company"] + len(CTX)]), 60)
 
-    out_xlsx = os.path.join(BASE, f"MA_US_Remote_{SNAP}.xlsx")
+    out_xlsx = os.path.join(OUT_DIR or BASE, f"MA_US_Remote_{SNAP}.xlsx")
     wb.save(out_xlsx)
     print(f"wrote {out_xlsx} ({os.path.getsize(out_xlsx) / 1e6:.0f} MB)",
           flush=True)

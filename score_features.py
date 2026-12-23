@@ -44,6 +44,7 @@ import date_basis as DB
 import level as LV
 import geo_lane as LOC
 import vocab as P
+import republisher
 import startup_build as SB
 import swath_vocab as V
 from remote_us_classify import us_basis
@@ -337,7 +338,10 @@ def _fresh_and_src(f, d, today, fabricated):
         f["fresh.recency"] = int(round(decay * 100))
         f["fresh.trusted"] = int(round(decay * TRUST[basis] * 100))
 
-    f["src.agg" if source in SB.EXCL_SRC else "src.direct"] = 100
+    # republisher.is_republished, the ONE test the master merge uses too.  Never
+    # EXCL_SRC: that set names Workday/Oracle/iCIMS/ADP, which are employer ATSes.
+    rep = republisher.is_republished(source, d.get("apply_url", "") or "", d.get("job_url", "") or "")
+    f["src.agg" if rep else "src.direct"] = 100
     if source in UNVERIFIABLE_SRC:
         f["src.unverifiable"] = 100
     ns = _f(d.get("n_sources")) or 1

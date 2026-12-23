@@ -41,5 +41,8 @@ jobs:
         run: python3 score_profile.py --verify
       - name: swath vocabulary selftest
         run: python3 swath_vocab.py --selftest
+      # The step engine, the supervisor rails, robots, geography, URL guards.
+      - name: crawler and orchestrator selftests
+        run: make -j2 --output-sync=target test-crawlers
       - name: everything compiles
         run: python3 -m compileall -q .

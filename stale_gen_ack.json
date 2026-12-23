@@ -1,0 +1,11 @@
+{
+ "_comment": "Acknowledged STALE-GEN outages, read by run_all._stale_gen_check (2026-12-20). {jsonl basename: {until: YYYY-MM-DD, inclusive; reason}}. An acknowledged stale file prints a STALE-GEN WARN line and does not fail the run; from the day after `until` it fails again. Keys starting with _ are comments.",
+ "icims.jsonl": {
+  "until": "2026-12-31",
+  "reason": "iCIMS platform-wide HTTP 504 outage (CloudFront) since 2026-12-18; re-verified 12-20 from two networks; icims_fetch exits 1 in seconds while it lasts"
+ },
+ "jobgether.jsonl": {
+  "until": "2026-12-25",
+  "reason": "Cloudflare browser challenge on every route since 2026-12-14 (702d007); not bypassed by design; retired_files drops it from 2026-12-25 (last ok 12-10 + 14 days)"
+ }
+}

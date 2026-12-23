@@ -86,9 +86,12 @@ from datetime import datetime, timezone
 import requests
 
 import contract_common as cc
+import state_refresh
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-TENANTS = os.path.join(BASE, "tenants", "paycom_path.csv")
+TENANT_FILES = (os.path.join(BASE, "tenants", "paycom.csv"),
+                os.path.join(BASE, "tenants", "paycom_path.csv"))
+TENANTS = TENANT_FILES[1]       # legacy name
 OUT = os.path.join(cc.NORM_DIR, "paycom.jsonl")
 STATE = os.path.join(BASE, "paycom_fetch_state.json")
 LEDGER = os.path.join(BASE, "paycom_posted_ledger.json")
@@ -453,7 +456,7 @@ def work(key, writer):
         _company, rows = fetch_board(key)
     except Dead:
         with _lock:
-            _state[key] = "dead"
+            _state[key] = state_refresh.dead_mark("gone", state_refresh.now_iso())
             _counts["dead"] += 1
         return
     except Exception as e:                           # noqa: BLE001
@@ -472,19 +475,36 @@ def work(key, writer):
         _counts["live" if rows else "empty"] += 1
 
 
+def load_tenants(paths=None):
+    """Union of tenants/paycom.csv (ViewJobDetails keys) and tenants/paycom_path.csv
+    (portal keys), deduped on the upper-cased client key (L4).  A missing file is skipped."""
+    seen, out = set(), []
+    for p in (paths or TENANT_FILES):
+        try:
+            with open(p, newline="", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+        except OSError:
+            continue
+        for r in rows:
+            t = (r.get("tenant") or "").strip().upper()
+            if t and t not in seen:
+                seen.add(t)
+                out.append(t)
+    return out
+
+
 def main():
     global _state, _ledger
     _state = cc.load_state(STATE)
     _ledger = cc.load_state(LEDGER)
-    with open(TENANTS, newline="", encoding="utf-8") as f:
-        tenants = [r["tenant"].strip() for r in csv.DictReader(f)
-                   if (r.get("tenant") or "").strip()]
+    tenants = load_tenants()
     # The corpus stores the key upper-cased and so does every real posting
     # link; the mined CSV lower-cases it.  The portal accepts either, but the
     # emitted apply_url has to be the form the corpus holds or the tier-2
     # dedupe key (company|title|apply_url) will not collapse onto it.
     todo = [t.upper() for t in tenants
-            if _state.get(t.upper()) not in ("done", "dead")]
+            if not (_state.get(t.upper()) == "done"
+                    or state_refresh.settled_dead(_state.get(t.upper()), key=t.upper()))]
     random.shuffle(todo)
     resolved = len(tenants) - len(todo)
     if LIMIT:

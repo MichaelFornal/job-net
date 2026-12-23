@@ -1,0 +1,6 @@
+# Extra exemptions for the HISTORY scan only; the working tree never sees these.
+# History cannot be edited in place, so what already shipped is recorded here.
+
+# Exports before 2026-12-22 carried home-directory paths (username and folder
+# name, no secret) that the handle exemption hid from the gate.
+/Users/michaelfornal

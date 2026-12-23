@@ -1,7 +1,8 @@
 #!/bin/bash
 # CDX crawlers are STRICTLY serial: archive.org is one rate-limited host and
 # running two at once just manufactures the ConnectionErrors we already saw.
-cd /Users/michaelfornal/Documents/jb || exit 1
+. "$(dirname "$0")/detach_self.sh"   # nohup'd? outlive the launching session (see file)
+cd "$(dirname "$0")" || exit 1
 echo "[$(date -u +%H:%M:%S)] === GREENHOUSE (discover -> probe -> fetch -> build) ==="
 ./gh_run_all.sh; echo "[$(date -u +%H:%M:%S)] greenhouse exit=$?"
 echo "[$(date -u +%H:%M:%S)] === LEVER ==="

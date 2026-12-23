@@ -3,17 +3,24 @@
 getro_fetch_jobs.py
 Fetch EVERY job from every live Getro board listed in getro_job_boards.csv.
 
-API (learned 2026-07-19):
+API (learned 2026-07-19; limits changed 2026-12-10 -- see getro_api.py):
     POST https://api.getro.com/api/v2/collections/{collection_id}/search/jobs
-    body: {"hits_per_page": 1000, "page": N}   # snake_case works; camelCase is ignored (20/page)
+    body: {"hits_per_page": 50, "page": N}   # snake_case; 50 is now the ceiling (422 above)
     resp: {"results": {"jobs": [...], "count": <total>}}
-    - No deep-pagination ceiling (verified past 13k results).
+    - 600 requests/minute per IP; getro_api.Client paces and handles 429s.
     - Python-urllib UA gets 403; browser UA is fine.
-    - Single keep-alive connection, modest pacing; concurrency risks 418/403.
+
+At 50 per page a full pass is ~32k requests (1000/page needed ~2.4k), so
+GETRO_WORKERS threads (default 4) fetch boards in parallel, largest first by
+the api_jobs count getro_check_live writes, all through one Client and its one
+limiter (GETRO_RPS, default 9/s).  Each worker pages its own board serially.
 
 Resumable: per-board state in getro_fetch_state.json; a board's jobs are only
 written to getro_all_jobs.jsonl after the whole board fetched cleanly, so the
 JSONL never contains partial boards. Re-run to retry failed/pending boards.
+
+GETRO_DATA_DIR (default: this repo) relocates the boards CSV, the JSONL and
+the state file -- the selftest and live smoke runs use it.
 
 Output line: {"board_id", "board_name", "board_url", "job": {raw job minus location_details}}
 """
@@ -21,24 +28,17 @@ Output line: {"board_id", "board_name", "board_url", "job": {raw job minus locat
 import csv
 import json
 import os
-import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import requests
+from getro_api import HPP, Client
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-BOARDS_CSV = os.path.join(BASE, "getro_job_boards.csv")
-OUT_JSONL = os.path.join(BASE, "getro_all_jobs.jsonl")
-STATE_JSON = os.path.join(BASE, "getro_fetch_state.json")
-
-HITS_PER_PAGE = 1000
-PACE_SECONDS = 0.3
-TIMEOUT = 40
-TRIES = 4
-BACKOFFS = [5, 15, 45]  # after try 1, 2, 3
-
-UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+DATA_DIR = os.environ.get("GETRO_DATA_DIR") or BASE
+BOARDS_CSV = os.path.join(DATA_DIR, "getro_job_boards.csv")
+OUT_JSONL = os.path.join(DATA_DIR, "getro_all_jobs.jsonl")
+STATE_JSON = os.path.join(DATA_DIR, "getro_fetch_state.json")
 
 
 def load_state():
@@ -55,34 +55,14 @@ def save_state(state):
     os.replace(tmp, STATE_JSON)
 
 
-def api_page(session, cid, page):
-    """One page fetch with retry/backoff. Returns parsed dict or raises."""
-    last = None
-    for attempt in range(TRIES):
-        try:
-            r = session.post(
-                f"https://api.getro.com/api/v2/collections/{cid}/search/jobs",
-                json={"hits_per_page": HITS_PER_PAGE, "page": page},
-                timeout=TIMEOUT,
-            )
-            if r.status_code == 200:
-                return r.json()
-            last = f"HTTP {r.status_code}"
-            # 4xx rate-limit style responses: back off hard, then retry
-        except requests.RequestException as e:
-            last = f"{type(e).__name__}: {e}"
-        if attempt < TRIES - 1:
-            time.sleep(BACKOFFS[min(attempt, len(BACKOFFS) - 1)])
-    raise RuntimeError(f"collection {cid} page {page}: {last}")
-
-
-def fetch_board(session, cid):
+def fetch_board(client, cid):
     """Fetch all jobs for one collection. Returns (jobs, reported_count)."""
     jobs = []
     page = 0
     count = None
     while True:
-        data = api_page(session, cid, page)
+        data = client.post(cid, "search/jobs",
+                           {"hits_per_page": HPP, "page": page})
         res = data.get("results", {})
         batch = res.get("jobs", [])
         if count is None:
@@ -93,14 +73,22 @@ def fetch_board(session, cid):
         page += 1
         if not batch or len(jobs) >= count:
             break
-        time.sleep(PACE_SECONDS)
     return jobs, count
 
 
-def main():
+def _api_jobs(board):
+    """getro_check_live's job count for ordering; blank or junk sorts as 0."""
+    try:
+        return int(board.get("api_jobs") or 0)
+    except ValueError:
+        return 0
+
+
+def main(client=None, workers=None):
     with open(BOARDS_CSV, encoding="utf-8") as f:
         boards = [r for r in csv.DictReader(f) if r["status"] == "live"]
-    boards.sort(key=lambda r: int(r["collection_id"]))
+    # Largest first, so a 100k-job board is not the last thing running.
+    boards.sort(key=lambda r: (-_api_jobs(r), int(r["collection_id"])))
 
     state = load_state()
     done = {k for k, v in state.items() if v.get("status") == "done"}
@@ -108,47 +96,57 @@ def main():
     print(f"{len(boards)} live boards, {len(done)} already done, {len(todo)} to fetch",
           flush=True)
 
-    session = requests.Session()
-    session.headers.update({"User-Agent": UA, "Accept": "application/json"})
+    if client is None:
+        client = Client()
+    if workers is None:
+        workers = int(os.environ.get("GETRO_WORKERS") or 4)
 
     total_jobs = sum(v.get("fetched", 0) for v in state.values()
                      if v.get("status") == "done")
     failed = []
     t0 = time.time()
+    lock = threading.Lock()   # the JSONL, the state file and stdout
 
-    for i, b in enumerate(todo, 1):
-        cid = b["collection_id"]
-        name = b["name"].strip()
-        try:
-            jobs, count = fetch_board(session, int(cid))
-        except Exception as e:
-            print(f"[{i}/{len(todo)}] FAIL {name} ({cid}): {e}", flush=True)
-            state[cid] = {"status": "failed", "error": str(e)}
-            save_state(state)
-            failed.append(name)
-            time.sleep(2)
-            continue
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futs = {pool.submit(fetch_board, client, int(b["collection_id"])): b
+                for b in todo}
+        for i, fut in enumerate(as_completed(futs), 1):
+            # pop, not index: a finished future holds its board's rows, and a
+            # full pass is ~1.58M rows (~6.8 GB parsed) if none is released.
+            b = futs.pop(fut)
+            cid = b["collection_id"]
+            name = b["name"].strip()
+            with lock:
+                try:
+                    jobs, count = fut.result()
+                except Exception as e:
+                    print(f"[{i}/{len(todo)}] FAIL {name} ({cid}): {e}",
+                          flush=True)
+                    state[cid] = {"status": "failed", "error": str(e)}
+                    save_state(state)
+                    failed.append(name)
+                    continue
 
-        with open(OUT_JSONL, "a", encoding="utf-8") as out:
-            for j in jobs:
-                out.write(json.dumps({
-                    "board_id": int(cid),
-                    "board_name": name,
-                    "board_url": b["board_url"],
-                    "job": j,
-                }, ensure_ascii=False) + "\n")
+                with open(OUT_JSONL, "a", encoding="utf-8") as out:
+                    for j in jobs:
+                        out.write(json.dumps({
+                            "board_id": int(cid),
+                            "board_name": name,
+                            "board_url": b["board_url"],
+                            "job": j,
+                        }, ensure_ascii=False) + "\n")
 
-        total_jobs += len(jobs)
-        state[cid] = {"status": "done", "count": count, "fetched": len(jobs),
-                      "name": name}
-        save_state(state)
-        note = "" if len(jobs) == count else f"  (reported {count})"
-        rate = (time.time() - t0) / i
-        eta_min = rate * (len(todo) - i) / 60
-        print(f"[{i}/{len(todo)}] {name} ({cid}): {len(jobs)} jobs{note}"
-              f"  | total {total_jobs}  | eta {eta_min:.0f}m", flush=True)
-        time.sleep(PACE_SECONDS)
+                total_jobs += len(jobs)
+                state[cid] = {"status": "done", "count": count,
+                              "fetched": len(jobs), "name": name}
+                save_state(state)
+                note = "" if len(jobs) == count else f"  (reported {count})"
+                rate = (time.time() - t0) / i
+                eta_min = rate * (len(todo) - i) / 60
+                print(f"[{i}/{len(todo)}] {name} ({cid}): {len(jobs)} jobs{note}"
+                      f"  | total {total_jobs}  | eta {eta_min:.0f}m", flush=True)
 
+    print(client.stats_line(), flush=True)
     print(f"\nDone. {total_jobs} job rows in {OUT_JSONL}", flush=True)
     if failed:
         print(f"{len(failed)} boards failed (re-run to retry): "

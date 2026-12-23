@@ -33,6 +33,8 @@ import concurrent.futures as cf
 
 import requests
 
+import probe_common as pc          # the re-probe TTL; see its docstring
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 SMOKE = int(os.environ.get("SMOKE") or 0)
 PFX = "smoke_" if SMOKE else ""
@@ -52,7 +54,7 @@ TIMEOUT = 30
 TRIES = 6
 
 RES_COLS = ["slug", "status", "company", "board_url", "api_url", "n_jobs",
-            "sources", "detail"]
+            "sources", "detail", pc.COL]
 
 _lock = threading.Lock()
 _rate_lock = threading.Lock()
@@ -101,6 +103,12 @@ def probe(cand):
                 r = s.get(API % slug, timeout=TIMEOUT)
                 if r.status_code == 404:
                     return "dead", 0, "404"
+                if r.status_code == 400:
+                    # "client validation error" -- the API rejects the
+                    # identifier itself, so it is settled, not transient.
+                    # Left in `error` it retried forever and held the exit
+                    # code at 1 (medcbo-inc, 2026-08-24).
+                    return "dead", 0, "400"
                 if r.status_code in (429, 418, 403):
                     slow_down()
                     last = "HTTP %d" % r.status_code
@@ -133,16 +141,37 @@ def main():
     with open(CAND_CSV, newline="", encoding="utf-8") as f:
         cands = list(csv.DictReader(f))
 
-    # Resume: live/empty/dead are settled, only error rows are re-probed.
-    done, keep = set(), []
+    # Resume: live/empty are settled; `dead` carries a TTL.
+    #
+    # `dead` is the only verdict that goes stale -- a company that adopted
+    # Rippling after the last probe stays invisible until we re-ask, and with
+    # no date column this file never re-asked: 2026-09-02 logged "2693
+    # candidates, 3258 settled, 0 to probe" with 710 dead slugs decided long
+    # ago.  Same freeze probe_common.py was written for on lever/greenhouse.
+    #
+    # `empty` is NOT re-probed: an empty board is a LIVE board with no
+    # postings today, it is already written to rippling_job_boards.csv, and
+    # whether it has jobs is the fetcher's question, not the probe's.
+    #
+    # An expired dead row is deliberately dropped from `keep` -- it is about
+    # to be re-probed and re-appended, and keeping it would duplicate the row.
+    ttl = pc.ttl_days()
+    done, keep, prev = set(), [], []
     if os.path.exists(RESULTS_CSV):
         with open(RESULTS_CSV, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                if row.get("status") in ("live", "empty", "dead"):
+                st = row.get("status")
+                if st not in ("live", "empty", "dead"):
+                    continue
+                prev.append(row)
+                if st in ("live", "empty") or not pc.expired(row, ttl):
                     done.add(row["slug"])
                     keep.append([row.get(c, "") for c in RES_COLS])
-                    _counts[row["status"]] += 1
+                    _counts[st] += 1
     todo = [c for c in cands if c["slug"] not in done]
+    _nlive, _nfresh, _nexp, _noth = pc.census(prev, ttl)
+    print("  re-probe TTL %gd: %d dead still fresh, %d dead expired"
+          % (ttl, _nfresh, _nexp), flush=True)
     if SMOKE and len(todo) > SMOKE:
         step = max(1, len(todo) // SMOKE)
         todo = todo[::step][:SMOKE]
@@ -173,7 +202,7 @@ def main():
                     w.writerow([c["slug"], status,
                                 c.get("name_hint") or pretty(c["slug"]),
                                 BOARD_URL % c["slug"], API % c["slug"], n,
-                                c.get("sources", ""), detail])
+                                c.get("sources", ""), detail, pc.stamp()])
                     f.flush()
                     ndone += 1
                     if ndone % 200 == 0:

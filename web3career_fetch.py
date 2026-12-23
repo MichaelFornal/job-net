@@ -411,9 +411,14 @@ def load_listing():
     return out
 
 
-def phase_listing(s, listing, state, t0):
-    """Walk /?page=N and append every unseen posting to the raw cache."""
-    page = int(state.get("next_page") or 1)
+def phase_listing(s, listing, state, t0, start=None):
+    """Walk /?page=N and append every unseen posting to the raw cache.
+
+    start=None is the deep walk: resume at the saved next_page and save it
+    again.  start=1 is the head walk: begin at the newest page, stop at the
+    first three pages in a row with nothing new, and leave next_page alone."""
+    persist = start is None
+    page = start or int(state.get("next_page") or 1)
     n_new = n_pages = 0
     empty_streak = 0
     local = threading.local()
@@ -484,12 +489,14 @@ def phase_listing(s, listing, state, t0):
                     page = stop_at
                     break
                 page += PAGE_BATCH
-                state["next_page"] = page
-                cc.save_state(STATE_JSON, state)
+                if persist:
+                    state["next_page"] = page
+                    cc.save_state(STATE_JSON, state)
                 print("    phase 1: page %d | %d cached postings | %.0fs"
                       % (page - 1, len(listing), time.time() - t0), flush=True)
-    state["next_page"] = page
-    cc.save_state(STATE_JSON, state)
+    if persist:
+        state["next_page"] = page
+        cc.save_state(STATE_JSON, state)
     return n_new, page
 
 
@@ -546,6 +553,13 @@ def emit(listing, cache):
     with open(tmp, "w", encoding="utf-8") as f:
         for jid, (href, ld, est) in listing.items():
             rec = build_row(jid, href, ld, est, cache.get(jid, ""))
+            # NO cc.stamp_seen here: `listing` is an append-only cache that is
+            # never pruned, so stamping today would mark every posting ever
+            # cached (years old included) as seen this run and the master
+            # window would never cut them.  seen_on stays blank and the
+            # master falls back to the posted rule.  The proper fix is a
+            # per-id "last seen on a listing page" date recorded in
+            # phase_listing and written here instead.
             f.write(json.dumps(rec) + "\n")
             n += 1
             if not rec["apply_url"].startswith(ROOT):
@@ -575,7 +589,21 @@ def main():
           % (advertised or "?", len(listing), len(cache),
              state.get("next_page") or 1), flush=True)
 
+    # HEAD WALK FIRST.  The feed is newest-first and next_page is a watermark
+    # into it, so resuming there only ever reaches OLDER postings -- and once
+    # the deep walk hit the end of the feed, every run re-read three pages of
+    # ids it already had and reported "+0 postings".  That was every run from
+    # 2026-08-14 to 2026-09-28: listing.jsonl did not grow by one row while
+    # the site went from 41.4k to 41.6k advertised, and on 2026-09-30 all 16
+    # rows on page 1 were missing from the cache.  The deep walk alone can
+    # never see page 1 again.
+    n_head = 0
+    if int(state.get("next_page") or 1) > 1:
+        n_head, head_end = phase_listing(s, listing, state, t0, start=1)
+        print("  head walk: +%d postings from pages 1-%d"
+              % (n_head, head_end - 1), flush=True)
     n_new, page = phase_listing(s, listing, state, t0)
+    n_new += n_head
     print("  phase 1 done: +%d postings (%d cached total), next_page=%d, "
           "%d rows dropped as slug-unmatched, %.0fs"
           % (n_new, len(listing), page, _unmatched[0], time.time() - t0),

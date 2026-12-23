@@ -324,7 +324,31 @@ _authoritative = {}     # platform -> {slug} whose rows this run may replace
 # board, so it cannot be blown by one enormous employer.
 DETAIL_BUDGET = int(os.environ.get("ATS_DETAIL_BUDGET") or 8000)
 _detail_spent = {"n": 0, "skipped_known": 0, "over_budget": 0}
-_dated = set()          # (platform, board, job_id) that already carry a date
+_dated = {}             # (platform, board, job_id) -> fields of the dated row
+_CARRY = ("posted", "city", "state", "country", "location", "employment_type")
+# BambooHR locationType, measured 2026-11-18 on 29 live boards: 0 = on-site,
+# 2 = hybrid, 1 = remote OR field/territory (~2/3 of US type-1 rows are
+# in-person field roles).  1 maps to Remote, but f_bamboohr applies it only
+# when the title does not look like a field role (FIELD_ROLE_RE).
+BAMBOO_LOCATION_TYPE = {"0": "On-site", "1": "Remote", "2": "Hybrid"}
+FIELD_ROLE_RE = re.compile(
+    r"(?i:\b(?:field|territory|regional|route|driver|technician|installer|merchandiser|in-home|home health|"
+    r"outside sales|district)\b)|-\s*[A-Z]{2}\s*$")
+
+
+def carry_known(platform, board, job_id, row):
+    """Fill the BLANK fields of `row` from the previous generation's dated row.
+
+    Delta-only detail skips a posting that already has a date, but its new row
+    is built from the listing alone, so without this the date (and JazzHR's
+    detail geography) is erased every run.  Fresh non-blank values always win.
+    """
+    known = _dated.get((platform, board, str(job_id)))
+    if known:
+        for k in _CARRY:
+            if not row.get(k) and known.get(k):
+                row[k] = known[k]
+    return row
 
 
 def _load_dated(platforms):
@@ -349,7 +373,8 @@ def _load_dated(platforms):
                     continue
                 jid = d.get("job_id") or ""
                 if jid:
-                    _dated.add((plat, d.get("board") or "", str(jid)))
+                    _dated[(plat, d.get("board") or "", str(jid))] = {
+                        k: d.get(k) or "" for k in _CARRY}
                     n += 1
         print(f"  {plat}: {n:,} posting(s) already dated — delta-only detail",
               flush=True)
@@ -582,18 +607,24 @@ def gj(s, platform, url):
     raise Transient(f"{url} failed after {tries} tries: {last}")
 
 
-def gt(s, platform, url, accept=None):
+def gt(s, platform, url, accept=None, host=None):
     """Throttled GET -> response text.  The gj() contract exactly, for the two
     platforms that serve HTML/RSS rather than JSON: "" means a genuinely empty
     or retired board, a transient failure RAISES so the board is retried
-    instead of being recorded as done-and-empty."""
+    instead of being recorded as done-and-empty.
+
+    `host`: the URL was read off a page, so it must be https on this host,
+    redirects included; otherwise it is not requested and reads as empty."""
     last = None
     tries = _tries()
     for attempt in range(tries):
         throttle(platform)
         try:
-            r = s.get(url, timeout=TIMEOUT,
-                      headers={"Accept": accept} if accept else None)
+            hdr = {"Accept": accept} if accept else None
+            r = cc.get_on_host(s.get, url, host, timeout=TIMEOUT, headers=hdr) \
+                if host else s.get(url, timeout=TIMEOUT, headers=hdr)
+            if r is None:
+                return ""
             if r.status_code == 200:
                 speed_up(platform)
                 return r.text or ""
@@ -657,12 +688,12 @@ def f_ashby(s, slug):
         if not et:
             continue
         loc = j.get("location") or ""
+        wm, rem = cc.ashby_work_mode(j)
         out.append(cc.row(
             source="ashby", source_type="ats", company=slug,
             title=j.get("title"), employment_type=et,
-            work_mode=cc.work_mode(j.get("isRemote"),
-                                   text=j.get("workplaceType") or loc),
-            location=loc, remote=bool(j.get("isRemote")),
+            work_mode=wm,
+            location=loc, remote=rem,
             posted=cc.ymd(iso=j.get("publishedAt")),
             apply_url=j.get("applyUrl") or j.get("jobUrl") or "",
             job_id=j.get("id"), board=slug,
@@ -854,15 +885,106 @@ def _bh_place(r):
     #
     # Order is free here, which is the only reason there is a choice to make:
     # us_basis proves the US off the `state` FIELD, ajb.regions_of matches the
-    # whole string, and local_build.where_fit segments on [;|] rather than on
+    # whole string, and geo_lane.where_fit segments on [;|] rather than on
     # commas, so town and state marker stay in one segment either way.
     loc = ", ".join(p for p in (city, state, country) if p)
     return loc, city, state, country
 
 
+# ---- bamboohr company name -------------------------------------------------
+# The list API carries no company, and the slug is often an abbreviation.  The
+# careers page does: measured 2026-11-18 its <title> is the generic "BambooHR"
+# but <meta property="og:site_name"> is the employer ("Studios Architecture" for
+# slug "studios"), so og:site_name is read first, then a non-generic <title>
+# (stripped of "Careers at"/"Jobs at"/" - Careers"/" Careers"/" Jobs"), then the
+# slug.  One GET per slug, cached in bamboohr_company_cache.json (written
+# atomically at the end of the run).  Never touches the network when s is None
+# or BH_NAME_FETCH=0.
+BH_NAME_CACHE = os.path.join(BASE, "bamboohr_company_cache.json")
+_bh_names = None
+_bh_names_dirty = False
+_bh_name_lock = threading.Lock()
+_BH_TITLE_RX = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
+_BH_META_RX = re.compile(r"<meta\b[^>]*>", re.I)
+_BH_PROP_RX = re.compile(r"""property\s*=\s*(?:"og:site_name"|'og:site_name')""", re.I)
+_BH_CONTENT_RX = re.compile(r"""content\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
+BH_NAME_BUDGET = int(os.environ.get("BH_NAME_BUDGET") or 2000)
+_bh_name_fetches = 0
+_BH_STRIP_RX = re.compile(r"^(?:Careers at|Jobs at)\s+|\s*-\s*Careers$|\s+Careers$|\s+Jobs$", re.I)
+_BH_GENERIC = {"", "bamboohr", "current openings", "careers", "jobs"}
+
+
+def _bh_name_of(body):
+    cand = ""
+    for tag in _BH_META_RX.findall(body or ""):
+        if _BH_PROP_RX.search(tag):
+            m = _BH_CONTENT_RX.search(tag)
+            if m:
+                cand = html.unescape(m.group(1) if m.group(1) is not None
+                                     else m.group(2)).strip()
+            break
+    if cand.casefold() in _BH_GENERIC:
+        m = _BH_TITLE_RX.search(body or "")
+        cand = html.unescape(re.sub(r"\s+", " ", m.group(1))).strip() if m else ""
+        cand = _BH_STRIP_RX.sub("", cand).strip()
+    return "" if cand.casefold() in _BH_GENERIC else cand
+
+
+def bamboo_company(s, slug):
+    global _bh_names, _bh_names_dirty
+    with _bh_name_lock:
+        if _bh_names is None:
+            try:
+                with open(BH_NAME_CACHE, encoding="utf-8") as f:
+                    _bh_names = json.load(f)
+            except (OSError, ValueError):
+                _bh_names = {}
+        hit = _bh_names.get(slug)
+    if hit:
+        return hit
+    fallback = slug.replace("-", " ").title()
+    if s is None or os.environ.get("BH_NAME_FETCH") == "0":
+        return fallback
+    global _bh_name_fetches
+    with _bh_name_lock:
+        if _bh_name_fetches >= BH_NAME_BUDGET:
+            return fallback      # drains over several runs; not cached
+        _bh_name_fetches += 1
+    throttle("bamboohr")
+    try:
+        r = s.get(f"https://{slug}.bamboohr.com/careers", timeout=TIMEOUT)
+    except requests.RequestException:
+        return fallback          # transient: not cached, retried next run
+    if r.status_code == 200:
+        name = _bh_name_of(r.text) or fallback
+    elif r.status_code in (404, 410):
+        name = fallback          # the page is gone: cache the fallback
+    else:
+        if r.status_code in (429, 418):
+            slow_down("bamboohr")
+        return fallback          # 429/5xx/403: transient, never cached
+    with _bh_name_lock:
+        _bh_names[slug] = name
+        _bh_names_dirty = True
+    return name
+
+
+def save_bamboo_names():
+    global _bh_names_dirty
+    with _bh_name_lock:
+        if not (_bh_names_dirty and _bh_names):
+            return
+        tmp = BH_NAME_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_bh_names, f, ensure_ascii=False, sort_keys=True)
+        os.replace(tmp, BH_NAME_CACHE)
+        _bh_names_dirty = False
+
+
 def f_bamboohr(s, slug):
     d = gj(s, "bamboohr", f"https://{slug}.bamboohr.com/careers/list")
     out = []
+    company = bamboo_company(s, slug) if (d.get("result") or []) else ""
     n_det = 0
     for r in (d.get("result") or []):
         et = CLASSIFY(r.get("employmentStatusLabel"),
@@ -874,27 +996,34 @@ def f_bamboohr(s, slug):
         if BH_DETAIL and _need_detail("bamboohr", slug, r.get("id")):
             posted = _bh_detail(s, slug, r.get("id"))
             n_det += 1
-        out.append(cc.row(
+        wm = cc.work_mode(r.get("isRemote"),
+                          text=str(r.get("locationType") or ""))
+        remote = bool(r.get("isRemote"))
+        lt = BAMBOO_LOCATION_TYPE.get(str(r.get("locationType")))
+        if r.get("locationType") is not None and lt:
+            if lt == "Remote":
+                if not FIELD_ROLE_RE.search(str(r.get("jobOpeningName") or "")):
+                    if not wm:
+                        wm = lt
+                    remote = True
+            elif not wm:
+                wm = lt
+        row = cc.row(
             posted=posted,
             source="bamboohr", source_type="ats",
-            company=slug.replace("-", " ").title(),
+            company=company,
             title=r.get("jobOpeningName"), employment_type=et,
-            work_mode=cc.work_mode(r.get("isRemote"),
-                                   text=str(r.get("locationType") or "")),
+            work_mode=wm,
             location=loc, city=city, state=state, country=country,
-            # `remote` stays False-by-absence, and that is a decision, not an
-            # oversight.  isRemote is null on all 567 jobs sampled across 40
-            # boards (2026-08-25), and locationType — its only candidate stand-in
-            # — takes three values (0:341, 1:96, 2:130) none of which correlates
-            # with "remote" appearing in the location text.  So which value means
-            # remote is UNKNOWN, and guessing is not free: geo_of runs its remote
-            # leg before the onsite one, so a wrong flag admits foreign rows on
-            # the strength of a made-up signal.  The Toronto board in the fixture
-            # set is exactly what that would let through.
-            remote=bool(r.get("isRemote")),
+            # isRemote is null on every job sampled (2026-08-25).  locationType
+            # 0 = on-site, 2 = hybrid feed work_mode only when it is blank; 1 is
+            # remote-or-field (measured 2026-11-18): it sets Remote + remote=True
+            # only when the title is not a field role (FIELD_ROLE_RE).
+            remote=remote,
             apply_url=f"https://{slug}.bamboohr.com/careers/{r.get('id')}",
             job_id=r.get("id"), board=slug,
-            board_url=f"https://{slug}.bamboohr.com/careers"))
+            board_url=f"https://{slug}.bamboohr.com/careers")
+        out.append(carry_known("bamboohr", slug, r.get("id"), row))
     return out
 
 
@@ -1007,9 +1136,9 @@ def _squash(v):
     return re.sub(r"\s+", " ", v or "").strip()
 
 
-def _jz_detail(s, url):
+def _jz_detail(s, url, slug):
     """employmentType + datePosted from the job page's JobPosting ld+json."""
-    body = gt(s, "jazzhr", url)
+    body = gt(s, "jazzhr", url, host=f"{slug}.applytojob.com")
     if not body:
         return {}
     for blob in _LD_RX.findall(body):
@@ -1094,14 +1223,14 @@ def f_jazzhr(s, slug):
         # the same already-dated ones every run.  Delta-only spends it on
         # postings that have no date yet, wherever they sit.
         if not JZ_NO_DETAIL and _need_detail("jazzhr", slug, code):
-            det = _jz_detail(s, url)
+            det = _jz_detail(s, url, slug)
         # (none) is JazzHR's literal placeholder for an unset department.
         if dept.lower() in ("(none)", "none"):
             dept = ""
         et = CLASSIFY(det.get("employment_type") or dept, title)
         if not et:
             continue
-        out.append(cc.row(
+        row = cc.row(
             source="jazzhr", source_type="ats", company=company,
             title=title, employment_type=et,
             work_mode=cc.work_mode(text=loc + " " + title),
@@ -1110,7 +1239,8 @@ def f_jazzhr(s, slug):
             remote="remote" in (loc + " " + title).lower(),
             posted=det.get("posted") or "",
             apply_url=url, job_id=code, board=slug,
-            board_url=f"https://{slug}.applytojob.com/apply/"))
+            board_url=f"https://{slug}.applytojob.com/apply/")
+        out.append(carry_known("jazzhr", slug, code, row))
     return out
 
 
@@ -1140,9 +1270,83 @@ def _tt_find(node, name):
     return ""
 
 
+_TT_REGION = {}          # bare slug -> "na" / "au" (found) or None (tried this run, none)
+_TT_REGIONS = ("na", "au")
+_TT_REGION_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "teamtailor_regions.json")
+_tt_lock = threading.Lock()
+_tt_loaded = [False]
+
+
+def _tt_load():
+    """Regions found on earlier runs, so a later run does not pay the bare 404."""
+    with _tt_lock:
+        if _tt_loaded[0]:
+            return
+        _tt_loaded[0] = True
+        try:
+            with open(_TT_REGION_PATH, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return
+        for k, v in (d.items() if isinstance(d, dict) else ()):
+            if v in _TT_REGIONS:
+                _TT_REGION.setdefault(k, v)
+
+
+def _tt_save():
+    """Every _TT_REGION write holds _tt_lock (worker threads probe concurrently), so
+    the snapshot below never sees the dict change size mid-iteration."""
+    with _tt_lock:
+        found = {k: v for k, v in dict(_TT_REGION).items() if v}
+        try:
+            tmp = "%s.%d.tmp" % (_TT_REGION_PATH, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(found, f, sort_keys=True)
+            os.replace(tmp, _TT_REGION_PATH)
+        except OSError:
+            pass
+
+
 def f_teamtailor(s, slug):
+    """Teamtailor serves a tenant on <slug>.teamtailor.com or, for the NA / AU
+    data regions, on <slug>.na / <slug>.au.  A bare slug that 404s is retried
+    once per run on each region; the region found is remembered across runs
+    (teamtailor_regions.json).  A transient failure of a region probe falls
+    back to the bare verdict (never turns a board into an error), and a region
+    is accepted only on a 200 body that is an RSS feed."""
+    if "." in slug:
+        return _f_teamtailor(s, slug, slug)
+    _tt_load()
+    region = _TT_REGION.get(slug)
+    if region:
+        return _f_teamtailor(s, "%s.%s" % (slug, region), slug)
+    body = gt(s, "teamtailor", f"https://{slug}.teamtailor.com/jobs.rss")
+    first = False
+    if isinstance(body, GoneText):
+        with _tt_lock:                          # test-and-set: one retry per slug per run
+            first = slug not in _TT_REGION
+            if first:
+                _TT_REGION[slug] = None
+    if first:
+        for r in _TT_REGIONS:
+            try:
+                b2 = gt(s, "teamtailor", f"https://{slug}.{r}.teamtailor.com/jobs.rss")
+            except Transient:
+                continue
+            if b2 and not isinstance(b2, GoneText) and "<rss" in b2:
+                with _tt_lock:
+                    _TT_REGION[slug] = r
+                _tt_save()
+                _seen.kind = None               # the bare-host 404 was not the verdict
+                return _f_teamtailor(s, "%s.%s" % (slug, r), slug, b2)
+    return _f_teamtailor(s, slug, slug, body)
+
+
+def _f_teamtailor(s, slug, board, body=None):
     base = f"https://{slug}.teamtailor.com"
-    body = gt(s, "teamtailor", f"{base}/jobs.rss")
+    if body is None:
+        body = gt(s, "teamtailor", f"{base}/jobs.rss")
     out = []
     if body:
         try:
@@ -1152,10 +1356,10 @@ def f_teamtailor(s, slug):
         # <channel><title> is the real company name ("Aignostics"), which the
         # slug only approximates — and the slug is sometimes disambiguated
         # ("asklocala-1671530238"), so it makes a poor display name.
-        company = slug
+        company = board
         for ch in (root.iter() if root is not None else []):
             if _tt_local(ch.tag) == "channel":
-                company = _squash(_tt_find(ch, "title")) or slug
+                company = _squash(_tt_find(ch, "title")) or board
                 break
         for item in (root.iter() if root is not None else []):
             if _tt_local(item.tag) != "item":
@@ -1198,7 +1402,7 @@ def f_teamtailor(s, slug):
                 country=countries[0] if countries else "",
                 remote=remote,
                 posted=_rfc822_ymd(_tt_find(item, "pubdate")),
-                apply_url=link, job_id=_tt_find(item, "guid"), board=slug,
+                apply_url=link, job_id=_tt_find(item, "guid"), board=board,
                 board_url=f"{base}/jobs"))
     if out:
         return out
@@ -1216,12 +1420,12 @@ def f_teamtailor(s, slug):
         if not et:
             continue
         out.append(cc.row(
-            source="teamtailor", source_type="ats", company=slug,
+            source="teamtailor", source_type="ats", company=board,
             title=title, employment_type=et,
             work_mode=cc.work_mode(text=title),
             posted=cc.ymd(iso=it.get("date_published")),
             apply_url=it.get("url") or "", job_id=it.get("id") or "",
-            board=slug, board_url=f"{base}/jobs"))
+            board=board, board_url=f"{base}/jobs"))
     return out
 
 
@@ -1758,6 +1962,13 @@ def build_queue(slugs):
     have = {(p, s) for p, s, _ in new}
     jobs = [(p, s, t) for (p, s), t in el.items() if (p, s) not in have]
     jobs += new
+    stale = _dirty_boards()
+    if stale:
+        jobs = [(p, s, t) for p, s, t in jobs if (p, s) not in stale]
+        jobs += [(p, s, "hot") for p, s in stale]
+        print(f"  {len(stale):,} board(s) promoted to hot from ATS_DIRTY "
+              f"({sum(stale.values()):,} postings the feed has and these "
+              f"boards' rows lack)", flush=True)
     # Tier order is submission order.  ThreadPoolExecutor submits in sequence,
     # so hot drains first and the budget truncates the COLD tail — which is
     # exactly the population worth dropping.  Shuffling happens WITHIN a tier so
@@ -1778,7 +1989,55 @@ def build_queue(slugs):
             # shuffle exists for survives -- sorting a sorted list would hand
             # one platform the whole head of the queue.
             chunk.sort(key=lambda j: prio.get(j[0], {}).get(j[1].lower(), 0))
+        if tier == "hot" and stale:
+            # Same shuffle-then-stable-sort: stale boards lead, biggest gap
+            # first, so a budget that cannot reach them all spends itself
+            # where the most missing postings are.
+            chunk.sort(key=lambda j: -stale.get((j[0], j[1]), 0))
         out += chunk
+    return out
+
+
+# A board fetched this recently is NOT promoted even if the feed still lists
+# postings its rows lack: the board chain just looked and did not see them
+# (a syndicated-but-unlisted req), so promoting it again would spend the
+# budget on the same board every run.
+DIRTY_MIN_AGE = int(os.environ.get("ATS_DIRTY_MIN_AGE") or 3)
+
+
+def _dirty_boards():
+    """{(platform, ledger slug): n} for known boards that a second source says
+    are stale.  ATS_DIRTY names a JSON {platform: {slug: n}} -- today only
+    workable_feed_fetch.py writes one: n is the count of postings Workable's
+    XML feed carries for that board's employer that its rows do not hold.
+
+    Retired boards and boards fetched within DIRTY_MIN_AGE days are skipped.
+    Unknown slugs are ignored, not queued as NEW: discovery has its own door.
+    """
+    path = os.environ.get("ATS_DIRTY")
+    if not path:
+        return {}
+    d = cc.load_state(path if os.path.isabs(path)
+                      else os.path.join(BASE, path))
+    want = {}
+    for p, m in (d or {}).items():
+        if p in PLATFORMS and isinstance(m, dict):
+            for s, n in m.items():
+                want[(p, str(s).lower())] = int(n or 0)
+    if not want:
+        return {}
+    cutoff = (datetime.date.today()
+              - datetime.timedelta(days=DIRTY_MIN_AGE)).isoformat()
+    out = {}
+    for p, t in al.tiers(_ledger, PLATFORMS).items():
+        for s, tier in t.items():
+            n = want.get((p, s.lower()))
+            if not n or tier == "retired":
+                continue
+            last_ok = (_ledger.get(f"{p}:{s}") or {}).get("last_ok") or ""
+            if last_ok[:10] > cutoff:
+                continue
+            out[(p, s)] = n
     return out
 
 
@@ -1913,6 +2172,10 @@ def main():
         for wr in _writers.values():
             wr.close()
         retire_repeat_failures()
+        try:
+            save_bamboo_names()
+        except OSError as e:
+            print(f"  bamboohr name cache not saved: {e}", flush=True)
         cc.save_state(STATE, _state)
         al.save(_ledger)
         _report_outcomes()

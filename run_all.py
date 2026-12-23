@@ -18,6 +18,12 @@ the single monolithic workbook All_Jobs_<date>.xlsx (all_jobs_build.py).
   python3 run_all.py --only getro,lever  refresh only these families
   python3 run_all.py --skip portals      refresh all but these
   python3 run_all.py --dry-run           print the full plan, execute nothing
+  python3 run_all.py --dump-plan         print the validated step table
+                                         (jb_dag JSON) and exit -- before the
+                                         guard, writes nothing
+  RUN_ALL_ENGINE=legacy python3 run_all.py [flags]
+                                         run the pre-table wiring
+                                         (run_all_legacy.py), same flags
   python3 run_all.py --rollback          undo an INTERRUPTED run: move every
                                          .prev.jsonl it rotated back into place
                                          (then run bare as usual)
@@ -31,8 +37,9 @@ Refresh semantics: fetchers append to their JSONL and skip boards marked done
 in their *_fetch_state.json, so a true refresh must rotate first.  Unless
 --resume is given, each selected family's JSONLs move to *.prev.jsonl (one
 generation kept as a safety net) and its state files are deleted.  Stateless
-appenders (boards_fetch, phenom_fetch) instead truncate their own output
-before every attempt so retries can't duplicate rows.
+appenders (boards_fetch) instead truncate their own output before every
+attempt so retries can't duplicate rows; phenom_fetch keys fresh-vs-resume off
+RUN_ALL_RUN_ID and folds its rows board-scoped, so it truncates nothing.
 
 Every step is supervised like run_supervised.sh: up to 40 relaunches (each
 fetcher resumes from its own per-item state), stdout+stderr appended to
@@ -54,12 +61,18 @@ Safety rails added 2026-09-15 (see the plan of that date):
     .prev before the disk fills.
   * a heartbeat every 15 min and logs/run_all_summary.json at the end.
 Exit codes: 0 clean, 1 some step FAILED (the build still ran), 3 refused.
+
+The wiring is a declarative table since 2026-11-25: plan_rows() turns
+build_plan()'s Steps into jb_dag Rows (deps, egress pool, barriers as internal
+rows) and jb_dag.run() executes them.  A table jb_dag refuses prints ENGINE
+FALLBACK and runs run_all_legacy.py instead, before anything is written.
 """
 
 import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -71,6 +84,8 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+
+import jb_dag
 
 # RUN_ALL_BASE is a TEST SEAM for run_all_selftest.py, which runs the whole
 # supervisor against fake step scripts in a temp dir.  Everything that touches
@@ -142,8 +157,18 @@ ENUM_SLACK = 3000  # --discover: sweep past the highest known collection id
 # the keys under these prefixes considered for re-fetch; everything else is
 # kept verbatim.  See state_refresh.main_paths.
 def _refresh_scopes():
+    # "paylocity:" added 2026-11-10.  It joined ATSTAIL_ONLY on 2026-09-16 but
+    # never this list, so its 3,007 tenants were fetched exactly once: all
+    # "done", 26,289 rows, no posting newer than September, while the step
+    # reported ok every night.  Same append + norm_dedupe path as the other
+    # five; the 09-16 run that fetched all 8,560 tenants took 2,117s, the same
+    # as a run without it.
+    # "join:" dropped 2026-12-20 with join itself (ATSTAIL_ONLY below): its
+    # keys are kept verbatim, never re-queued.
     return {os.path.join(BASE, "atstail_fetch_state.json"):
-            ("pinpoint:", "keka:", "join:", "taleo:", "wttj:")}
+            ("pinpoint:", "keka:", "taleo:", "wttj:", "paylocity:",
+             "clearcompany:", "isolvedhire:", "healthcaresource:",
+             "adpmyjobs:", "peopleclick:")}
 
 
 def _envf(name, default):
@@ -153,7 +178,15 @@ def _envf(name, default):
         return float(default)
 
 
-FETCH_TRIES = 40   # steps that resume from a state file
+# Steps that resume from a state file.  40 -> 6 on 2026-11-25 (spec B2): in
+# the 35 runs of logs/run_all_history.jsonl no step ever needed more than 4
+# attempts (rippling_fetch_jobs, PARTIAL each time), and every bound that used
+# to make 40 survivable is now explicit -- the stall rule ends an identical
+# streak at STALL_REPEATS, a network drop is held without spending an
+# attempt, and the whole-step deadline (Step.deadline) bounds the rest.  At
+# 40 a step that failed DIFFERENTLY each time (no streak) kept relaunching
+# until something else stopped it.
+FETCH_TRIES = 6
 LOCAL_TRIES = 2    # local transforms / miners (a failure is deterministic)
 RETRY_SLEEP = _envf("RUN_ALL_RETRY_SLEEP", 3)
 # Seconds a step gets to honour SIGTERM before the hard timeout escalates to
@@ -163,9 +196,9 @@ RETRY_SLEEP = _envf("RUN_ALL_RETRY_SLEEP", 3)
 TERM_GRACE = float(os.environ.get("RUN_ALL_TERM_GRACE") or 60)
 
 # ---- the stall rule (run_step) ---------------------------------------------
-# FETCH_TRIES=40 exists so a fetcher that crashed can resume from its state --
-# forty relaunches that each make PROGRESS.  Forty relaunches that make none
-# is a stall: on 2026-09-15 rippling_fetch_jobs banked 2,568 of 2,569 boards on
+# FETCH_TRIES exists so a fetcher that crashed can resume from its state --
+# relaunches that each make PROGRESS (it was 40 until 2026-11-25).  Relaunches
+# that make none are a stall: on 2026-09-15 rippling_fetch_jobs banked 2,568 of 2,569 boards on
 # attempt 1, then spent attempts 2-15 (~11 min, still going when the run was
 # cancelled) re-trying one board that answers HTTP 400, printing the same
 # "Done. 0 job rows ...; 1 boards failed" every time -- and holding
@@ -185,6 +218,17 @@ STALL_MIN = _envf("RUN_ALL_STALL_MIN", 15)
 PARTIAL_SLEEP = _envf("RUN_ALL_PARTIAL_SLEEP", 30)
 STALL_SLEEPS = tuple(float(x) for x in (
     os.environ.get("RUN_ALL_STALL_SLEEPS") or "60,180,300,600").split(","))
+# Whole-step deadlines (Step.deadline, spec B1).  TIE: when a row's
+# per-attempt ceiling (hard_timeout) would fire within this many seconds of
+# its deadline, the CEILING wins -- the kill keeps the legacy outcome
+# (terminal FAILED timeout, strict row check) instead of becoming a
+# deadline PARTIAL; the attempt may then run up to TIE seconds past the
+# deadline.  24 rows have deadline == attempt_timeout.  RELAUNCH: no attempt
+# after the first starts with less than this left -- a relaunch that can
+# only be cut short re-runs the step's pre hook (boards_fetch truncates
+# boards_all.jsonl) for nothing.
+DEADLINE_TIE_S = 60.0
+DEADLINE_RELAUNCH_MIN_S = 300.0
 # A failed attempt while the NETWORK is down is not evidence about the step:
 # hold (without spending the attempt) until it is back, up to this long.
 NET_WAIT_MIN = _envf("RUN_ALL_NET_WAIT_MIN", 90)
@@ -200,8 +244,48 @@ NET_PROBES = (("www.google.com", 443), ("one.one.one.one", 443),
 #   ashby_fetch_jobs.py:215                      "K boards failed — re-run to retry"
 #   atstail_fetch.py:1315                        "K tenants failed — re-run to retry"
 # re.match, not fullmatch: several append " (re-run to retry)".
+# Budgets that are handed to BOTH a step's env and its parent ceiling.  One
+# name each, so the two cannot drift apart again.
+PAYLOCITY_BUDGET = os.environ.get("PAYLOCITY_BUDGET_MIN") or "30"
+# 15 -> 20, 2026-11-10: personio_all_jobs.jsonl is ROTATED each run, so a
+# board the budget does not reach is simply missing from that generation --
+# and the queue was in CSV order, so it was the same ~508-board alphabetical
+# tail every night (~2.4k rows).  The remainder measured ~90s of work.
+# 20 -> 90, 2026-11-24: since 11-17 Personio's CloudFront blocks an IP after
+# ~700 requests a window, so the fetcher now paces at 2 rps (~75 min for ~9k
+# boards) instead of 12.  At 20 min it settled ~1,000 boards a night and the
+# row check rebuilt from the 11-15 generation every run.  Off the critical
+# path: the refresh phase runs ~140 min on boards/yc/manatal.  A run that
+# still falls short carries its unreached boards' rows from the .prev
+# (personio_fetch_jobs.carry_unreached), so it no longer trips the row check
+# -- and, since 2026-11-25, the check judges only the boards it SETTLED
+# (personio_settled.json vs the same boards' .prev rows), so the carry cannot
+# blind it either.
+PERSONIO_ENV = {"PERSONIO_BUDGET_MIN":
+                os.environ.get("PERSONIO_BUDGET_MIN") or "90"}
+# yc, 2026-11-25 (spec E): since ~11-15 YC throttles us and the fetch took
+# ~8,500 s (427 s before) -- a refresh-phase tie with boards/manatal.  It now
+# backs off for real (one widen per 429 block, decaying), queues boards
+# oldest-first off the durable yc_board_ledger.json, stops submitting at
+# this budget and carries the boards it did not reach from the .prev
+# (yc_fetch_jobs.carry_unreached).  Stated here so the parent can ceiling it
+# (budget + grace); the fetcher alone still defaults to 45.
+# 45 -> 140, 2026-12-20: 45 cut 5 of 5 runs at 559-606 of ~1,770 boards (YC
+# 429s hold it near 13 boards/min), so every board was ~3 runs stale.  A
+# full pass is ~135 min and ends before the refresh long pole (workday
+# 163-213 min, getro -> ats 177-190 min since 12-10): 0 added wall time.
+YC_ENV = {"YC_BUDGET_MIN": os.environ.get("YC_BUDGET_MIN") or "140"}
 PARTIAL_BOARDS = (r"Done\. \d+ job rows in .*; [1-9]\d* boards failed"
                   r"|\d+ (?:boards|tenants) failed — re-run to retry")
+# A step's LAST line saying it stopped short (a budget, a page cap) -> the
+# summary's `capped` list.  yc and personio end a budget stop on their
+# BUDGET REACHED line, with the "Done. ..." line (PARTIAL_BOARDS' shape)
+# right before it; they exit 0 then, so PARTIAL_BOARDS is never asked of it.
+CAPPED_RE = r"INCOMPLETE|BUDGET REACHED|still pending"
+# wttj_fetch.main's two short-corpus endings (it exits 1 on both, rows
+# already written): the budget stop and the <99.5% reconciliation.
+WTTJ_PARTIAL = (r"! stopped on WTTJ_BUDGET_MIN -- corpus is PARTIAL"
+                r"|! coverage below 99\.5%")
 
 # ---- run marker, lock, safety gates ----------------------------------------
 STATE_FILE = os.path.join(LOGS, "run_all.state.json")
@@ -210,6 +294,21 @@ SUMMARY_FILE = os.path.join(LOGS, "run_all_summary.json")
 HISTORY_FILE = os.path.join(LOGS, "run_all_history.jsonl")
 LAST_SUCCESS_FILE = os.path.join(LOGS, "run_all.last_success.json")
 SHRUNK_DIR = os.path.join(LOGS, "shrunk")
+# The generation ledger (spec 2026-11-25 D): {jsonl basename: {data_date,
+# fallbacks, last_fresh_ok, fresh, carried}} for every rotated family and
+# every contract_norm file the fetch-ok ledger covers.  personio FALLBACK'd
+# seven nights running on the 11-16 generation with rc 0 and nothing said
+# so; now the count survives the run and STALE-GEN escalates it.
+GENERATIONS_FILE = os.path.join(LOGS, "generations.json")
+STALE_GEN_FALLBACKS = 3     # consecutive FALLBACKs -> STALE-GEN, exit 1
+STALE_GEN_DAYS = 5          # days since the last fresh ok -> STALE-GEN, exit 1
+# Acknowledged outages (2026-12-20): {jsonl basename: {"until": "YYYY-MM-DD"
+# (inclusive), "reason": "..."}}, keys starting with "_" are comments.  A
+# stale file named there is a WARN line, not a FAIL, until the date; then it
+# fails as before.  Tracked next to this file (a decision, like the deadline
+# table); RUN_ALL_STALE_ACK names another file (a test seam).
+STALE_GEN_ACK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "stale_gen_ack.json")
 EXIT_REFUSED = 3   # not 2: argparse exits 2 on a usage error
 # Phases in which a death leaves the live JSONLs half-fetched (rotating,
 # refresh) or leaves a finished fetch unbuilt (build -> --build-only).  NOT
@@ -223,6 +322,14 @@ SHRINK_FLOOR = _envf("RUN_ALL_SHRINK_FLOOR", 0.6)
 SHRINK_FLOOR_STRICT = 0.9
 SHRINK_FLOORS = {"getro": 0.9}
 SHRINK_GUARD = os.environ.get("RUN_ALL_SHRINK_GUARD", "1") != "0"
+# The per-board row check (carrying families, spec 2026-11-25 9b) needs a
+# sample: below this many .prev rows under the boards a run SETTLED, the
+# ratio is noise -- 1 settled board that closed every posting would fall the
+# family back, 2 settled boards with no .prev rows would read "ok".  Such a
+# run is "settled-thin": judged on the whole-file floor only, its fallback
+# count left alone, and it is NOT fresh data (last_fresh_ok does not move),
+# so five thin nights in a row escalate on age -- the honest "blocked" alarm.
+SETTLED_MIN_PREV_ROWS = int(_envf("RUN_ALL_SETTLED_MIN_PREV_ROWS", 200))
 # Disk: preflight refuses below MIN_FREE, warns below WARN_FREE; the build-tail
 # guard pauses at PAUSE, resumes at RESUME, gives up on the paused step after
 # KILL_MIN; .prev is pruned before bh_build_combined when below PRUNE_BELOW.
@@ -235,17 +342,39 @@ DISK_KILL_MIN = _envf("RUN_ALL_DISK_KILL_MIN", 30)
 DISK_POLL_S = _envf("RUN_ALL_DISK_POLL_S", 10)
 PRUNE_BELOW_GB = _envf("RUN_ALL_PRUNE_BELOW_GB", 25)
 HEARTBEAT_MIN = _envf("RUN_ALL_HEARTBEAT_MIN", 15)
+# The Himalayas API route.  boards_fetch walks himalayas.app/jobs/api with a
+# cursor, and WITHOUT a key it shares one daily pool (reset 00:00 UTC) with
+# every other caller -- by the time this runs that pool is usually spent: the
+# 2026-11-12 run stopped at 27% of ~120k jobs, every origin request a 429.  A
+# free key (himalayas.app/signup/developer, keys at /api-keys) gets its own
+# 60/min and 10,000/UTC day; a full walk is ~6,000 requests.  The file holds
+# the bare key; run_all hands its PATH to the step, never the key itself.
+HIMALAYAS_KEY_FILE = (os.environ.get("HIMALAYAS_API_KEY_FILE")
+                      or os.path.expanduser("~/.config/jb/himalayas_api_key"))
+
+
+def _himalayas_keyed():
+    if (os.environ.get("HIMALAYAS_API_KEY") or "").strip():
+        return True
+    try:
+        with open(HIMALAYAS_KEY_FILE, encoding="utf-8") as f:
+            return bool(f.read().strip())
+    except OSError:
+        return False
 
 _print_lock = threading.Lock()
 _failed_lock = threading.Lock()   # _failed writes vs the discovery hand-off
 _failed = {}       # family -> step name that failed
 _discovery_failed = {}  # same, but for the best-effort discovery phase only:
-                        # recorded and reported, never fatal (see main())
-_bg_threads = []   # discovery chains nothing waits for (see `background` in
-                   # main()): started with the rest, joined after the build
-                   # tail so they bank their state without gating any fetcher.
-_bg_tags = set()   # their tags, so the post-build join can move THEIR failures
-                   # to _discovery_failed without touching refresh/build ones.
+                        # recorded and reported, never fatal (the fatal=False
+                        # rows of plan_rows; moved at @disc_barrier, @rotate,
+                        # @refresh_end and @bg_join, exactly where legacy
+                        # main() moved them)
+_bg_tags = set()   # the background discovery chains (BACKGROUND_DISC +
+                   # deferred phenom-disc): started with the rest, joined at
+                   # @bg_join after the build tail; their tags let that join
+                   # move THEIR failures to _discovery_failed without touching
+                   # refresh/build ones.
 
 # Child processes, the marker, and the cross-thread bits the signal handler,
 # disk guard and heartbeat read.  The locks the handler takes are RLocks: it
@@ -259,10 +388,25 @@ _state_lock = threading.RLock()
 _state = {}        # in-memory mirror of logs/run_all.state.json
 _records = []      # one dict per step outcome, for the summary
 _records_lock = threading.Lock()
+# contract_norm basenames some step of THIS run declares as its out=.  Only
+# these can be "frozen" in a sense worth reading; the rest of contract_norm is
+# superseded legacy files (ats_*.jsonl, boards.jsonl, bullhorn.jsonl, ...) and
+# files normalize_mined rewrites after the snapshot.  Audit 2026-11-10: the
+# unscoped list ran to 26 names, most of them noise, and hid themuse's 0-row
+# night in plain sight.
+_owned_norm = set()
 _built = set()     # build sheets that already ran inside their refresh chain
 _rowcheck = {}     # live path -> verdict dict
 _chain_ok = {}     # refresh chain tag -> True/False once it has finished
+# Chains a row of which ended as a deadline PARTIAL: cut mid-pass, so NOT a
+# clean chain -- its rotated generation gets the strict row-check floor, in
+# the chain's own check and in the sweep, and _chain_ok stays False.  (A
+# stall PARTIAL is different: that fetcher finished its pass.)
+_deadline_cut = set()
 _run = {"dry": False, "resume": False, "run_id": None, "phase": None}
+_gen = {}          # logs/generations.json, loaded on first use (_gen_state)
+_stale_gen = []    # "<file>: <reason>" escalated this run (STALE-GEN)
+_stale_gen_ack = []  # "<file>: <reason> -- acknowledged until ..." (WARN)
 
 
 def say(msg):
@@ -290,12 +434,19 @@ def _rows(path):
         return 0
 
 
+# The three list fetchers already receive every posting's description and used to
+# throw it away; jd_capture keeps it in jd_text.db at zero extra requests.  The
+# `projects` lane (projects_build.py) reads it.  JB_CAPTURE_JD=0 in the parent env
+# turns it off; proj_jd_fetch.py prune keeps the file from growing without bound.
+JD_ENV = {"JB_CAPTURE_JD": os.environ.get("JB_CAPTURE_JD", "1")}
+
+
 class Step:
     def __init__(self, name, argv=None, env=None, needs=(), pre=None,
                  func=None, tries=FETCH_TRIES, soft_needs=(), ok_rc=(0,),
                  hard_timeout=None, out=(), progress=(), partial_ok=None,
                  first_env=None, skip_if=None, marks_built=False,
-                 cleanup=()):
+                 cleanup=(), deadline=None):
         self.name = name          # log tag
         self.argv = argv          # subprocess argv (script + args), or None
         self.env = env or {}      # extra env vars
@@ -321,6 +472,16 @@ class Step:
         # Kills produce a negative rc, which the retry guard below refuses to
         # retry -- a step killed for overrunning must not start over.
         self.hard_timeout = hard_timeout
+        # WHOLE-STEP wall clock in SECONDS, across every attempt and every
+        # retry nap (spec 2026-11-25 B1; hard_timeout bounds ONE attempt).
+        # Its clock leaves out time spent in _hold_for_network and time the
+        # disk guard held the child SIGSTOPped: neither is the step's doing.
+        # Hit after the step banked data (an attempt WROTE its out= files or
+        # ended on its partial_ok line) -> PARTIAL, a success; otherwise a
+        # terminal "timeout" failure, like a hard_timeout kill.  plan_rows
+        # gives every subprocess row one (run_all_deadlines.json, from
+        # tools/deadlines.py); None = unbounded, the legacy behaviour.
+        self.deadline = deadline
         # Progress evidence for the stall rule.  `out`: files the step APPENDS
         # to (growth = progress).  `progress`: small files whose CONTENT change
         # is progress (hashed).  Never list a file another chain also writes
@@ -378,6 +539,87 @@ def _ceiling(env, grace_min=None):
     return None
 
 
+ALIAS_REBUILD_DAYS = 7
+
+
+# The slug sweep (slug_discover_boards) runs once a week, 2026-12-20.  It
+# greps the master + getro jsonl (~40-60 min of background, ~7 GB of reads)
+# and its residual is 0 new boards (discovery audit 4a, item 6): the
+# Wayback crawl it once walked is off (CDX_ENABLE), and alt_discover's
+# sidecar already hands ats_fetch the Common Crawl slugs.  "Last ran" comes
+# from the run history, not the weekday, so a missed week runs on the next
+# night.  SLUG_SWEEP_EVERY_DAYS=0 plans it every run.
+SLUG_SWEEP_EVERY_DAYS = 7
+SLUG_SWEEP_SLACK_DAYS = 0.5   # nightly launch times drift by hours
+
+
+def _last_ok_age_days(step, now=None):
+    """Days since the start of the newest run_all (HISTORY_FILE) in which
+    `step` ended ok, partial or tolerated; inf with no such run."""
+    best = None
+    try:
+        with open(HISTORY_FILE, encoding="utf-8") as f:
+            for line in f:
+                if '"%s"' % step not in line:
+                    continue
+                try:
+                    h = json.loads(line)
+                    if not any(r.get("step") == step and r.get("outcome") in
+                               ("ok", "partial", "tolerated")
+                               for r in h.get("steps") or ()):
+                        continue
+                    t = datetime.fromisoformat(
+                        str(h.get("started_utc"))).timestamp()
+                except (ValueError, TypeError, AttributeError):
+                    continue
+                best = t if best is None else max(best, t)
+    except OSError:
+        pass
+    if best is None:
+        return float("inf")
+    return ((now or time.time()) - best) / 86400.0
+
+
+def _slug_sweep_due(args):
+    """Plan slug_discover_boards tonight?  Yes when its last ok run is
+    SLUG_SWEEP_EVERY_DAYS old (less SLUG_SWEEP_SLACK_DAYS), and always under
+    CDX_ENABLE=1 (a real crawl moves rippling-disc's and workday-disc's
+    input, and they wait on the sweep) or `--only slugs`."""
+    try:
+        every = float(os.environ.get("SLUG_SWEEP_EVERY_DAYS")
+                      or SLUG_SWEEP_EVERY_DAYS)
+    except ValueError:
+        every = SLUG_SWEEP_EVERY_DAYS
+    if every <= 0 or os.environ.get("CDX_ENABLE") == "1" \
+            or "slugs" in (getattr(args, "only", "") or "").split(","):
+        return True
+    age = _last_ok_age_days("slug_discover_boards")
+    if age >= every - SLUG_SWEEP_SLACK_DAYS:
+        return True
+    say(f"[slugs] slug_discover_boards last finished ok {age:.1f} days ago:"
+        f" not planned tonight (weekly since 2026-12-20; "
+        f"SLUG_SWEEP_EVERY_DAYS=0 plans it every run)")
+    return False
+
+
+def _file_age_days(path, now=None):
+    """Days since path was last written; inf when it is absent."""
+    try:
+        return ((now or time.time()) - os.path.getmtime(path)) / 86400.0
+    except OSError:
+        return float("inf")
+
+
+def _ceiling_s(seconds, grace_min=None):
+    """_ceiling() for a step whose own limit is declared in SECONDS or under a
+    name that does not end in _BUDGET_MIN (THEMUSE_BUDGET, CJ_DEADLINE,
+    JG_MAX_MIN...).  _ceiling() matches on the key suffix, so handing it one
+    of those returns None without a word -- jobgether ran from 2026-09-04 to
+    2026-09-30 with a "ceiling" that was exactly that.
+    """
+    return _ceiling({"X_BUDGET_MIN": str(float(seconds) / 60.0)}, grace_min)
+
+
 _SIG_SUBS = (
     (re.compile(r"0x[0-9a-fA-F]+"), "0x_"),
     (re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?"
@@ -385,14 +627,18 @@ _SIG_SUBS = (
     (re.compile(r"\b\d{1,2}:\d{2}:\d{2}\b"), "<hms>"),
     (re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|seconds|min|mins)\b"),
      "<dur>"),
+    # yc_fetch_jobs' "Done." line ends "; r429=<n>" (2026-11-25): the 429
+    # count of the attempt, not progress -- two retries re-failing the same
+    # boards must still read as identical.
+    (re.compile(r"\br429=\d+\b"), "r429=<n>"),
 )
 
 
 def _signature(line):
     """An attempt's final line with what differs between two IDENTICAL
     failures normalised away: object addresses (a requests error carries
-    `object at 0x...`), timestamps, durations.  Counts are KEPT on purpose --
-    "5 boards failed" -> "3 boards failed" is progress."""
+    `object at 0x...`), timestamps, durations, yc's r429=<n>.  Counts are
+    KEPT on purpose -- "5 boards failed" -> "3 boards failed" is progress."""
     for rx, rep in _SIG_SUBS:
         line = rx.sub(rep, line)
     return line.strip()
@@ -536,35 +782,137 @@ def _record(tag, step, outcome, attempts, t0, rc=None, last="", wrote=None,
     weeks while ~392k rows -- 95-98% of them in no other pipe -- went stale.
     """
     with _records_lock:
+        for o in step.out:
+            if os.path.dirname(os.path.abspath(o)) == os.path.abspath(NORM):
+                _owned_norm.add(os.path.basename(o))
         _records.append({"tag": tag, "step": step.name, "outcome": outcome,
                          "attempts": attempts,
                          "secs": round(time.time() - t0, 1),
                          "rc": rc, "last": (last or "")[:300],
-                         "wrote": wrote, "bytes_delta": bytes_delta})
+                         "wrote": wrote, "bytes_delta": bytes_delta,
+                         "outs": [os.path.basename(o) for o in step.out
+                                  if _ledgered_out(o)]})
 
 
-def _wait_child(proc, step, tag):
-    """(rc, timed_out).  hard_timeout enforcement lives here."""
-    if not step.hard_timeout:
-        return proc.wait(), False
+def _rotated_names():
+    """Basenames of every JSONL rotation moves (rotate_jsonls, every
+    family): the family dumps in BASE and the contract_norm ones."""
+    return {os.path.basename(q) for fam in FAMILIES
+            for q, _chain in rotate_jsonls(fam)}
+
+
+def _ledgered_out(path):
+    """An out= file the fetch-ok ledger keys: any contract_norm file, and
+    (spec 2026-11-25 D) a rotated family JSONL in BASE -- personio, rippling,
+    yc, dover, notion, greenhouse, ashby, lever, getro.  The BASE names are
+    never contract_norm sources: contract_common.retired_files skips any
+    ledger name with no file in contract_norm/."""
+    d = os.path.dirname(os.path.abspath(path))
+    return d == os.path.abspath(NORM) or (
+        d == os.path.abspath(BASE)
+        and os.path.basename(path) in _rotated_names())
+
+
+def _sig_group(proc, sig):
+    """Signal the child's whole process group.  Every step is started with
+    start_new_session=True, so pgid == pid and this reaches grandchildren too
+    (discover_standing's ProcessPool workers would otherwise be orphaned)."""
+    if proc.returncode is not None:
+        return          # already reaped: its pid may be reused
     try:
-        return proc.wait(timeout=step.hard_timeout), False
-    except subprocess.TimeoutExpired:
-        # SIGTERM first: these fetchers checkpoint their state and several
-        # install a handler to flush on the way out, so a straight SIGKILL
-        # would throw away work that is already paid for.  SIGKILL only if it
-        # will not go.
-        _ht = (f"{step.hard_timeout / 60:.0f}-min"
-               if step.hard_timeout >= 60 else f"{step.hard_timeout:.0f}s")
-        say(f"[{tag}] {step.name} exceeded its {_ht} hard timeout — "
-            f"terminating")
-        proc.terminate()
+        os.killpg(proc.pid, sig)
+    except OSError:
         try:
-            return proc.wait(timeout=TERM_GRACE), True
+            proc.send_signal(sig)
+        except OSError:
+            pass
+
+
+# pid -> [seconds paused in closed intervals, start of the open one or None].
+# The disk guard writes it (SIGSTOP / SIGCONT); run_step's clocks read it so
+# a step is never charged for time it spent frozen.  run_step drops its
+# child's entry once the attempt is over.
+_paused = {}
+_paused_lock = threading.Lock()
+
+
+def _pause_note(pid, stopped, now=None):
+    """Only a pid run_step registered (at launch, under _paused_lock) is
+    tracked: a note that lands after its attempt ended (pid gone, maybe
+    reused) changes nothing."""
+    now = time.time() if now is None else now
+    with _paused_lock:
+        rec = _paused.get(pid)
+        if rec is None:
+            return
+        if stopped:
+            if rec[1] is None:
+                rec[1] = now
+        elif rec[1] is not None:
+            rec[0] += now - rec[1]
+            rec[1] = None
+
+
+def _paused_secs(pid, now=None):
+    now = time.time() if now is None else now
+    with _paused_lock:
+        rec = _paused.get(pid)
+        if not rec:
+            return 0.0
+        return rec[0] + (now - rec[1] if rec[1] is not None else 0.0)
+
+
+def _dur(secs):
+    return f"{secs / 60:.0f}-min" if secs >= 60 else f"{secs:.0f}s"
+
+
+def _wait_child(proc, step, tag, left=None):
+    """(rc, why): why is None, "attempt" (hard_timeout: one attempt's
+    ceiling) or "deadline" (`left` seconds of the step's whole-step deadline
+    ran out).  Both clocks leave out the time the disk guard held the child
+    SIGSTOPped.  A near-tie goes to the ATTEMPT ceiling: when it would fire
+    within DEADLINE_TIE_S of the deadline, the child runs to it and the kill
+    is a hard_timeout kill -- the legacy outcome for a hand-set ceiling --
+    never a deadline PARTIAL.  (Both clocks fall at the same rate, so which
+    one binds is fixed for the whole attempt.)"""
+    if not step.hard_timeout and left is None:
+        return proc.wait(), None
+    t_start = time.time()
+    while True:
+        ran = time.time() - t_start - _paused_secs(proc.pid)
+        a_left = (step.hard_timeout - ran if step.hard_timeout
+                  else float("inf"))
+        d_left = left - ran if left is not None else float("inf")
+        if a_left <= d_left + DEADLINE_TIE_S:
+            binding, rem = "attempt", a_left
+        else:
+            binding, rem = "deadline", d_left
+        if rem <= 0:
+            why = binding
+            break
+        try:
+            return proc.wait(timeout=rem), None
         except subprocess.TimeoutExpired:
-            say(f"[{tag}] {step.name} ignored SIGTERM — killing")
-            proc.kill()
-            return proc.wait(), True
+            continue    # re-measure: a pause in between moved the line
+    # SIGTERM first: these fetchers checkpoint their state and several
+    # install a handler to flush on the way out, so a straight SIGKILL
+    # would throw away work that is already paid for.  SIGKILL only if it
+    # will not go.  CONT too: a child the disk guard SIGSTOP'd cannot act on
+    # TERM.
+    if why == "attempt":
+        say(f"[{tag}] {step.name} exceeded its {_dur(step.hard_timeout)} "
+            f"hard timeout — terminating")
+    else:
+        say(f"[{tag}] {step.name} reached its {_dur(step.deadline or 0)} "
+            f"whole-step deadline — terminating")
+    _sig_group(proc, signal.SIGTERM)
+    _sig_group(proc, signal.SIGCONT)
+    try:
+        return proc.wait(timeout=TERM_GRACE), why
+    except subprocess.TimeoutExpired:
+        say(f"[{tag}] {step.name} ignored SIGTERM — killing")
+        _sig_group(proc, signal.SIGKILL)
+        return proc.wait(), why
 
 
 def _mark_built(step):
@@ -586,7 +934,8 @@ def run_step(step, tag, dry):
         if _rows(f) < 1:
             say(f"[{tag}] NOOP {step.name}: no {os.path.basename(f)} yet "
                 f"— nothing to fetch (not a failure)")
-            _record(tag, step, "noop", 0, t0)
+            _record(tag, step, "noop", 0, t0,
+                    last=f"no {os.path.basename(f)} yet")
             return True
     for f in step.needs:
         if not os.path.exists(f):
@@ -615,13 +964,58 @@ def run_step(step, tag, dry):
     # rows on purpose: workday.jsonl is 1.1GB and counting its lines every run
     # would cost more than the signal is worth.
     stats_run0 = _stats(step.out)
+    # The whole-step deadline's clock (Step.deadline): wall time since t0
+    # less `excluded` -- time inside _hold_for_network, and the time the disk
+    # guard held a child SIGSTOPped (added per attempt from _paused).
+    excluded = 0.0
+
+    def left():
+        return (None if step.deadline is None
+                else step.deadline - (time.time() - t0 - excluded))
+
+    def deadline_end(n, rc, last, short=False):
+        # The deadline ran out (or, short=True, too little of it is left to
+        # relaunch).  Data banked -> PARTIAL, a success, but the chain is
+        # marked _deadline_cut: it stopped mid-pass, so its generation is
+        # row-checked on the strict floor.  Nothing banked -> a terminal
+        # timeout, like a hard_timeout kill.
+        if launches and n < 1:
+            n = 1       # an uncharged (network-held) launch still ran once
+        _dl = _dur(step.deadline)
+        how = (f"has under {DEADLINE_RELAUNCH_MIN_S:.0f}s of its {_dl} "
+               f"whole-step deadline left after {n} attempt(s) — not "
+               f"relaunching" if short else
+               f"ran out of its {_dl} whole-step deadline after {n} "
+               f"attempt(s)")
+        if banked or wrote_any:
+            say(f"[{tag}] DEADLINE {step.name} {how}; its data is banked — "
+                f"accepted as PARTIAL (strict row check for {tag})  | "
+                f"{last[:90]}")
+            _deadline_cut.add(tag)
+            _mark_built(step)
+            _record(tag, step, "partial", n, t0, rc, last,
+                    wrote=(wrote_any if step.out else None),
+                    bytes_delta=_delta(stats_run0, step))
+            return True
+        say(f"[{tag}] DEADLINE {step.name} {how} with nothing banked — "
+            f"failed (see logs/{step.name}.log)  | {last[:90]}")
+        _record(tag, step, "timeout", n, t0, rc, last)
+        return False
+
     attempt = 0
     while attempt < step.tries:
+        if step.deadline is not None:
+            lf = left()
+            if lf <= 0:
+                return deadline_end(attempt, rc, last)
+            if launches and lf < DEADLINE_RELAUNCH_MIN_S:
+                return deadline_end(attempt, rc, last, short=True)
         attempt += 1
         if _stopping.is_set():
             _record(tag, step, "killed", attempt - 1, t0, rc, last)
             return False
         if step.pre:
+            pre_sizes = _sizes(step.out)
             # Contained.  An OSError here (disk full — this box has hit 4 GiB)
             # used to propagate out of run_chain PAST done_event.set(), so the
             # run exited 0 with the output missing and every waiter on that
@@ -632,6 +1026,11 @@ def run_step(step, tag, dry):
                 say(f"[{tag}] FAIL {step.name} pre-hook: {e}")
                 _record(tag, step, "failed", attempt, t0, None, str(e))
                 return False
+            if any(0 <= b < a for a, b in zip(pre_sizes, _sizes(step.out))):
+                # The hook shrank an out= file (boards_fetch truncates
+                # boards_all.jsonl before every attempt): whatever earlier
+                # attempts banked there is gone, so it no longer counts.
+                banked = wrote_any = False
         if step.func is not None:
             try:
                 step.func()
@@ -671,16 +1070,41 @@ def run_step(step, tag, dry):
                 proc = subprocess.Popen(
                     [PY] + step.argv, cwd=BASE, env=env, stdout=log,
                     stderr=subprocess.STDOUT, start_new_session=True)
+                with _paused_lock:
+                    _paused[proc.pid] = [0.0, None]
                 _active[proc.pid] = (tag, step.name, proc, step.argv,
                                      time.time())
             _state_write()
             try:
-                rc, timed_out = _wait_child(proc, step, tag)
+                rc, why = _wait_child(proc, step, tag, left())
             finally:
                 _active.pop(proc.pid, None)
+                with _paused_lock:
+                    rec = _paused.pop(proc.pid, None)
+                if rec:
+                    excluded += rec[0] + (time.time() - rec[1]
+                                          if rec[1] is not None else 0.0)
             log.write(f"=== [{step.name}] attempt {attempt} exit {rc} ===\n")
         last = _attempt_last(log_path, offset)
         wrote_any = wrote_any or bool(_wrote(stats0, step))
+        timed_out = why == "attempt"
+        if why == "deadline":
+            # Killed by the whole-step deadline: never retried, whatever its
+            # exit code.  Banked = an attempt ended on its partial_ok line
+            # (`banked`, the stall rule's evidence) or WROTE its out= files
+            # (`wrote_any`, the zero-write check's) -- and neither was since
+            # wiped by a relaunch's pre hook.  A child that merely exited 0
+            # on the TERM proves nothing about its data.
+            for q in step.cleanup:
+                try:
+                    os.remove(q)
+                    say(f"[{tag}] removed {os.path.basename(q)} left by the "
+                        f"killed {step.name}")
+                except OSError:
+                    pass
+            banked = banked or bool(step.partial_ok
+                                    and re.match(step.partial_ok, last))
+            return deadline_end(attempt, rc, last)
         if rc in step.ok_rc:
             if rc:
                 say(f"[{tag}] note {step.name} exited {rc} — tolerated "
@@ -700,9 +1124,14 @@ def run_step(step, tag, dry):
         # Attempt 2 ran 9h24m and gated every fetcher in the run behind it.
         # A signal means an operator, the OOM killer, or a supervising timeout
         # decided this process should stop; running it again defies that.
-        if rc < 0:
-            say(f"[{tag}] {step.name} killed by signal {-rc} on attempt "
-                f"{attempt} — NOT retrying (see logs/{step.name}.log)")
+        # A hard-timed-out step is terminal even when it handled the TERM and
+        # exited with a positive code (secondary_sites/phenom: sys.exit(143)):
+        # a second attempt would burn a second ceiling.
+        if rc < 0 or timed_out:
+            say(f"[{tag}] {step.name} "
+                + (f"hard-timed-out (exit {rc})" if timed_out
+                   else f"killed by signal {-rc}")
+                + f" on attempt {attempt} — NOT retrying (see logs/{step.name}.log)")
             for q in step.cleanup:
                 # A killed builder leaves its half-written .tmp behind -- up
                 # to 2.6 GB for bh_build_combined, on a disk the guard only
@@ -723,7 +1152,10 @@ def run_step(step, tag, dry):
         # nothing about the step, so it is neither charged nor compared.
         if holds < 5 and not _net_up():
             holds += 1
-            if _hold_for_network(tag, step.name):
+            th = time.time()
+            back = _hold_for_network(tag, step.name)
+            excluded += time.time() - th    # never charged to the deadline
+            if back:
                 attempt -= 1
                 continue
         sig = _signature(last)
@@ -767,6 +1199,10 @@ def run_step(step, tag, dry):
             nap = PARTIAL_SLEEP
         else:
             nap = STALL_SLEEPS[min(streak - 2, len(STALL_SLEEPS) - 1)]
+        if step.deadline is not None:
+            nap = max(0.0, min(nap, left()))    # never nap past the deadline
+            if left() - nap < DEADLINE_RELAUNCH_MIN_S:
+                return deadline_end(attempt, rc, last, short=True)
         say(f"[{tag}] exit {rc} from {step.name} attempt {attempt}; "
             f"retrying in {nap:.0f}s"
             + (f" (identical x{streak})" if streak > 1 else ""))
@@ -835,13 +1271,19 @@ class Gate:
 # provable no-op until the tail families are wired and given weights.  Bounding
 # the 13 chains that already work would be a behaviour change to working code.
 WEIGHT = {
-    # The 13 pre-existing chains are deliberately ABSENT (weight 0, unmetered):
+    # The pre-existing chains are deliberately ABSENT (weight 0, unmetered):
     # bounding code that already works would be a behaviour change, and getro
-    # runs for hours anyway, so the tail fits inside its shadow.
-    "workday": 64, "atstail-rest": 48, "oracle": 24, "icims": 20, "adp": 12,
+    # runs for hours anyway, so the tail fits inside its shadow.  Except
+    # zohorecruit, 48 since 2026-11-25 (spec B3): zoho_fetch is
+    # atstail_fetch.py with ATSTAIL_ONLY=zohorecruit -- the same WORKERS=48
+    # pool atstail-rest is metered for -- so it was 48 unmetered sockets.
+    "workday": 64, "atstail-rest": 48, "zohorecruit": 48, "oracle": 24,
+    "icims": 20, "adp": 12,
     "eightfold": 10, "paycom": 8, "jobvite": 8, "gem": 8, "comeet": 8,
     "themuse": 6, "remoteleaf": 6, "web3career": 5, "careerjet": 4,
-    "jobgether": 4, "nicheboards": 1,
+    "jobgether": 4, "nicheboards": 1, "staffing": 1,
+    "nlx": 1, "builtin": 1, "bigtech": 1, "startupboards": 1,
+    "sitemap_jobs": 1,
 }
 # 112, not 96.  At 96 the two heaviest chains could NEVER overlap -- workday
 # (64) + atstail-rest (48) = 112 -- so atstail-rest was admitted the exact
@@ -852,16 +1294,41 @@ WEIGHT = {
 # pinpoint/keka/join/taleo/wttj), so there is no shared-host penalty to
 # provoke, and the cap was never a real egress ceiling anyway: it meters 15
 # chains while 29 others run unmetered at weight 0.
-GATE = Gate(int(os.environ.get("RUN_ALL_CONC") or 112))
+#
+# 160, not 112, 2026-11-25 (spec B4).  At 112 workday (64) + atstail-rest
+# (48) filled the cap EXACTLY, so any other weighted tenant chain still
+# running (oracle 24, icims 20, adp 12, ...) kept atstail-rest out: on 11-24
+# it waited 73 min for permits and ended at ~+121 min instead of ~+48.  Now
+# zoho is metered too (48, the same atstail_fetch.py pool) and ordered before
+# atstail-rest (B3), so workday + one atstail_fetch.py + 48 permits for the
+# rest of the weighted tail = 160.  Still a cap: the 23 weighted chains sum
+# to 290.  This is the jb_dag "egress" pool cap (_run_dag); GATE is the
+# legacy Gate, which nothing in this file drives any more.
+EGRESS_CAP_DEFAULT = 160
 
 
-def gated(tag, steps, dry, wait_event=None, done_event=None, post_steps=()):
+def _egress_cap():
+    """The egress pool cap: RUN_ALL_CONC when set, else 160 (read when the
+    run starts, so a test or an operator can override it)."""
+    return int(os.environ.get("RUN_ALL_CONC") or EGRESS_CAP_DEFAULT)
+
+
+GATE = Gate(_egress_cap())
+
+
+def gated(tag, steps, dry, wait_event=None, done_event=None, post_steps=(),
+          admit_event=None, fail_soft=False):
     """Thread body: optional dependency wait, then a weighted permit.
 
     THE RULE: wait on the Event BEFORE acquiring, never while holding a permit.
     A chain that waits for its producer while holding capacity the producer
     needs is a deadlock, and the release must be in a finally — a leaked permit
     starves every remaining chain for the life of the run.
+
+    wait_event may be one Event or a tuple of them (all are waited on).
+    admit_event is set the moment this chain HOLDS its permit -- not when it
+    finishes -- so another chain can queue behind its admission without
+    queueing behind its run (see wd_admitted in main()).
 
     post_steps run AFTER done_event is set and the permit released: the
     family's build sheet, moved here from the serial build tail so it runs
@@ -870,14 +1337,26 @@ def gated(tag, steps, dry, wait_event=None, done_event=None, post_steps=()):
     "<tag>-sheet", so a failed sheet does not read as "getro chain failed".
     They run only when the chain itself succeeded -- otherwise the row-check
     sweep may still swap the family's data, and the tail builds it after.
+
+    fail_soft is handed to run_chain: every step runs even after one fails
+    (the "standing" discovery chain, whose steps are independent).
     """
     def _run():
-        if wait_event is not None:
-            wait_event.wait()
+        evs = wait_event if isinstance(wait_event, tuple) else (wait_event,)
+        for ev in evs:
+            if ev is not None:
+                ev.wait()
         w = WEIGHT.get(tag, 0)
-        GATE.acquire(w)
         try:
-            ok = run_chain(tag, steps, dry, done_event=done_event)
+            GATE.acquire(w)
+        finally:
+            # In a finally: chains queued behind this admission must never be
+            # stranded by it.
+            if admit_event is not None:
+                admit_event.set()
+        try:
+            ok = run_chain(tag, steps, dry, done_event=done_event,
+                           fail_soft=fail_soft)
         finally:
             GATE.release(w)
         _chain_ok[tag] = ok
@@ -923,11 +1402,20 @@ def run_chain(tag, steps, dry, done_event=None, fail_soft=False):
 
 
 # ---------------------------------------------------------------- helpers
+def _plan_tag(fn, tag):
+    """Name a closure for --dump-plan: jb_dag renders `_plan_tag` in place of
+    __name__, so a plan shows `truncate(<paths>)` / `rowcheck:<chain>` /
+    `built:<name>` -- what tools/plan_trace_legacy.py renders for the legacy
+    file -- instead of `_t` / `_fn` / `<lambda>`."""
+    fn._plan_tag = tag
+    return fn
+
+
 def truncate(*paths):
     def _t():
         for q in paths:
             open(q, "w").close()
-    return _t
+    return _plan_tag(_t, "truncate(" + ",".join(paths) + ")")
 
 
 def rotate_jsonls(fam):
@@ -952,7 +1440,9 @@ def rotate_jsonls(fam):
         # nothing to preserve — which is exactly the hole backfill_from_prev()
         # existed to paper over.
         "portals": [(os.path.join(NORM, "boards_all.jsonl"), "boards"),
-                    (os.path.join(NORM, "phenom_all.jsonl"), "phenom"),
+                    # phenom_all.jsonl is NOT rotated: phenom_fetch folds each
+                    # run board-scoped, so boards the budget did not reach keep
+                    # their last rows (a rotation would hand it an empty file).
                     (os.path.join(NORM, "bullhorn_all.jsonl"), "bullhorn")],
         "rippling": [(p("rippling_all_jobs.jsonl"), "rippling"),
                      (p("rippling_tenant_all_jobs.jsonl"), "rippling")],
@@ -962,6 +1452,21 @@ def rotate_jsonls(fam):
         "notion": [(p("notion_all_jobs.jsonl"), "notion")],
         "greenhouse": [(p("greenhouse_all_jobs.jsonl"), "greenhouse")],
         "ashby": [(p("ashby_all_jobs.jsonl"), "ashby")],
+        # wttj since 2026-11-25 (spec B5).  It truncated its own file with
+        # --truncate and was never rotated, so a night the Algolia walk came
+        # back short (budget stop, a 403 storm) REPLACED 88k rows with
+        # whatever it got and nothing compared the two.  Rotated like
+        # boards_all: the live file is the night's generation, .prev the
+        # last one, and rowcheck_wttj falls back below the floor.  The pair
+        # lives in contract_norm/: wttj.prev.jsonl is outside every reader
+        # (contract_common.norm_files skips *.prev stems, norm_dedupe and
+        # bh_build_combined skip ".prev." names), and the fetch-ok ledger
+        # keys the LIVE name, so a fallback records "restored" for
+        # wttj.jsonl and contract_common.retired_files reads that as
+        # not-ok -- the same path boards_all/bullhorn_all take.
+        # wttj_fetch_state.json is a last-run report, not resume state:
+        # nothing to delete.
+        "wttj": [(os.path.join(NORM, "wttj.jsonl"), "wttj")],
         # slugs emits candidate lists, not job rows.
         "slugs": [],
         # Deliberately EMPTY.  zohorecruit is one of six families sharing
@@ -1161,6 +1666,108 @@ def rotate_family(fam, dry):
                 os.remove(q)
 
 
+# ---- tenants/ around the prelude (spec 2026-11-25 B11) ----------------------
+_tenants_snap = {}      # ok, t (when taken), names
+
+
+def _miner_files():
+    """The tenants/*.csv basenames ats_mine_tenants may write
+    (ats_mine_tenants.output_files) -- the ONLY lists the prelude snapshot
+    and restore touch.  Other channels own the rest of tenants/: on
+    2026-11-24 phenom_discover_boards (the deferred phenom-disc chain,
+    background, not gated on the prelude) rewrote tenants/phenom.csv at
+    12:30:42, inside the miner's 12:29-12:41 window, and a restore of the
+    whole directory would have reverted it.  None when the miner module
+    cannot be read (then there is no snapshot: nothing is restored)."""
+    try:
+        import ats_mine_tenants
+        return set(ats_mine_tenants.output_files())
+    except Exception as e:  # noqa: BLE001 — a missing snapshot is a warning
+        say(f"[prelude] WARN cannot read ats_mine_tenants' output list: "
+            f"{type(e).__name__}: {e}")
+        return None
+
+
+def _tenants_snapshot():
+    """Copy the miner's own tenants/*.csv (_miner_files) to
+    logs/tenants_snapshot/ (one generation, replaced each run; a .tmp dir
+    swapped in, so a kill mid-copy never leaves a half snapshot under the
+    real name).  Never raises: without a snapshot the miner still runs --
+    its per-file writes are atomic -- the restore just has nothing to put
+    back."""
+    _tenants_snap.clear()
+    owned = _miner_files()
+    if owned is None:
+        say("[prelude] WARN no snapshot of tenants/ — a failed "
+            "ats_mine_tenants cannot be undone this run")
+        return
+    src, dst = p("tenants"), os.path.join(LOGS, "tenants_snapshot")
+    try:
+        names = sorted(n for n in os.listdir(src) if n in owned) \
+            if os.path.isdir(src) else []
+        tmp = dst + ".tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        for n in names:
+            shutil.copy2(os.path.join(src, n), os.path.join(tmp, n))
+        shutil.rmtree(dst, ignore_errors=True)
+        os.replace(tmp, dst)
+    except OSError as e:
+        say(f"[prelude] WARN no snapshot of tenants/ ({e}) — a failed "
+            f"ats_mine_tenants cannot be undone this run")
+        return
+    _tenants_snap.update(ok=True, t=time.time(), names=set(names),
+                         owned=owned)
+    say(f"[prelude] snapshot of the miner's tenants/ lists: {len(names)} "
+        f"file(s) -> logs/tenants_snapshot/")
+_tenants_snapshot._plan_tag = "tenants:snapshot"
+
+
+def _tenants_restore():
+    """After the miner: if it did not succeed, put ITS lists back as the
+    snapshot found them -- every one it changed restored (tmp +
+    os.replace), every one it created since removed -- BEFORE any tenant
+    fetcher starts (they wait on this row).  Only _miner_files(): a list
+    another channel wrote meanwhile (tenants/phenom.csv) is left alone.  A
+    miner that succeeded keeps its output.  The miner's failure still counts
+    (the prelude stays failed)."""
+    with _records_lock:
+        ok = any(r["tag"] == "prelude" and r["step"] == "ats_mine_tenants"
+                 and r["outcome"] in ("ok", "tolerated", "partial")
+                 for r in _records)
+    if ok:
+        return
+    if not _tenants_snap.get("ok"):
+        say("[prelude] ats_mine_tenants did not succeed and there is no "
+            "snapshot of tenants/ — the fetchers read it as the miner left "
+            "it")
+        return
+    import filecmp
+    src, snap = p("tenants"), os.path.join(LOGS, "tenants_snapshot")
+    put, gone = [], []
+    for n in sorted(_tenants_snap["names"]):
+        live, kept = os.path.join(src, n), os.path.join(snap, n)
+        if os.path.exists(live) and filecmp.cmp(kept, live, shallow=False):
+            continue
+        tmp = live + ".restore.tmp"
+        shutil.copy2(kept, tmp)
+        os.replace(tmp, live)
+        put.append(n)
+    for n in sorted(_tenants_snap["owned"] - _tenants_snap["names"]):
+        q = os.path.join(src, n)
+        if (os.path.exists(q)
+                and os.path.getmtime(q) >= _tenants_snap["t"] - 1):
+            os.remove(q)
+            gone.append(n)
+    say(f"[prelude] ats_mine_tenants did not succeed — restored its "
+        f"tenants/ lists from the pre-prelude snapshot: {len(put)} put back"
+        + (f" ({', '.join(put)})" if put else "")
+        + f", {len(gone)} new one(s) removed"
+        + (f" ({', '.join(gone)})" if gone else "")
+        + "; other channels' lists untouched")
+_tenants_restore._plan_tag = "tenants:restore"
+
+
 def max_collection_id():
     """The id ENUM_SLACK is measured from: the highest id ever SCANNED, not the
     highest one FOUND.
@@ -1259,8 +1866,12 @@ def _state_write(**updates):
     with _state_lock:
         _state.update(updates)
         _state["updated_utc"] = _now()
+        # Report children (tag "report", after phase=done) are left out:
+        # they only read the finished master, and listing them would make
+        # the next run's guard refuse while one is still reading it.
         _state["children"] = [{"pid": pid, "step": v[1], "argv": v[3]}
-                              for pid, v in list(_active.items())]
+                              for pid, v in list(_active.items())
+                              if v[0] != "report"]
         try:
             os.makedirs(LOGS, exist_ok=True)
             _atomic_json(STATE_FILE, _state)
@@ -1530,6 +2141,13 @@ def _preflight(args):
             f"indicator of a disk crunch in the build tail (swapfiles share "
             f"this volume).  Biggest users: {_top_rss()}.  Close them before "
             f"the build tail starts (~4h in).")
+    if _himalayas_keyed():
+        say("[preflight] himalayas=KEYED (own 60/min + 10,000/day)")
+    else:
+        say(f"[preflight] WARN himalayas is UNKEYED: {HIMALAYAS_KEY_FILE} is "
+            f"missing or empty, so boards_fetch falls back to the shared daily "
+            f"pool, which is usually spent by now.  The walk pauses and "
+            f"carries the rest forward, but it will not finish.")
     return fatal
 
 
@@ -1573,65 +2191,543 @@ def _rotated_pairs(chain=None):
     return [x for x in pairs if chain is None or x[2] == chain]
 
 
+# carry_unreached's json.dumps writes the flag exactly so.
+CARRIED_MARK = b'"carried": true'
+
+
+def _count_marked(path, mark=CARRIED_MARK):
+    """Occurrences of `mark` in `path`, streamed (no JSON parse); 0 when the
+    file is missing.  A match split across two chunks is counted once."""
+    n, tail = 0, b""
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(16 << 20), b""):
+                buf = tail + chunk
+                n += buf.count(mark)
+                tail = buf[-(len(mark) - 1):]
+    except FileNotFoundError:
+        return 0
+    return n
+
+
+def _sidecar_path(live, fam):
+    """A carrying fetcher's <family>_settled.json, next to its JSONL
+    (personio_fetch_jobs writes personio_settled.json).  One per family: a
+    family that rotates two JSONLs (rippling) must not write one until the
+    sidecar says which file it describes."""
+    return os.path.join(os.path.dirname(live), f"{fam}_settled.json")
+
+
+def _settled_boards(live, fam):
+    """{board: fresh rows} the family's fetcher SETTLED this run, from its
+    sidecar -- None when there is none, it is unreadable, or it is another
+    run's.  "This run" is _run's id (run_all hands it to the child as
+    RUN_ALL_RUN_ID) or, for a --build-only re-entry, the interrupted run's
+    (resumed_from): the live file is that run's generation."""
+    try:
+        with open(_sidecar_path(live, fam), encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("boards"), dict):
+        return None
+    ids = {_run.get("run_id"), _state.get("resumed_from")} - {None}
+    return d["boards"] if d.get("run_id") in ids else None
+
+
+def _board_rows(path):
+    """One pass over a JSONL -> {"rows": lines, "fresh": {board: rows not
+    carried}, "every": {board: rows}, "carried": rows, "oldest": the oldest
+    carried row's seen_on}.  A row's board is its "slug" (personio, yc,
+    dover all key on it) or "board"."""
+    out = {"rows": 0, "fresh": {}, "every": {}, "carried": 0, "oldest": None}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            out["rows"] += 1
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            b = rec.get("slug") or rec.get("board")
+            out["every"][b] = out["every"].get(b, 0) + 1
+            if rec.get("carried") is True:
+                out["carried"] += 1
+                so = str(rec.get("seen_on") or "")[:10]
+                if so and (out["oldest"] is None or so < out["oldest"]):
+                    out["oldest"] = so
+            else:
+                out["fresh"][b] = out["fresh"].get(b, 0) + 1
+    return out
+
+
+def _age_days(iso, today=None):
+    """Whole days from an ISO date to today (_today()); None if unparseable."""
+    try:
+        d = datetime.strptime(str(iso)[:10], "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+    return ((today or _today()) - d).days
+
+
 def _check_pair(live, prev, chain, fam, strict, ino=None):
     """Judge one rotated JSONL against its .prev and, below the floor, fall
     back to the .prev.  Exit status says nothing about data: the 2026-08-31
     run exited 0 while one himalayas 503 cut boards_all 97,997 -> 23,283 and
-    flipped 42,875 triage cards to dead.  This compares rows."""
+    flipped 42,875 triage cards to dead.  This compares rows.
+
+    PER BOARD when the family carries (spec 2026-11-25 D/9b).  A fetcher
+    that copies its unsettled boards' rows from the .prev
+    (personio_fetch_jobs.carry_unreached) blinds a whole-file count: one
+    settled board plus the carry still reads ~100%.  When the family's
+    <fam>_settled.json is THIS run's, the floor compares the fresh rows of
+    the boards it settled against the .prev rows of the SAME boards, and
+    carried rows are left out -- unless the settled boards hold fewer than
+    SETTLED_MIN_PREV_ROWS .prev rows ("settled-thin": the whole file only);
+    without a sidecar (or with another run's), the whole file as before.  The whole-file floor still applies under a
+    sidecar too: carry can only inflate the file, so it cannot hide a loss
+    there -- and it catches a run whose carry never happened (0 boards
+    settled over an empty file is not vacuously ok).  Either way the line
+    says fresh=N carried=M, and the verdict goes into the generation ledger
+    (_gen_rowcheck)."""
     with _critical:
         if live in _rowcheck:
             return _rowcheck[live]
-        prev_n, live_n = _count_lines(prev), _count_lines(live)
+        prev_n = _count_lines(prev)
         floor = max(SHRINK_FLOORS.get(fam, SHRINK_FLOOR),
                     SHRINK_FLOOR_STRICT if strict else 0.0)
         v = {"family": fam, "chain": chain, "prev": prev, "floor": floor,
-             "prev_rows": prev_n, "live_rows": live_n}
+             "prev_rows": prev_n}
         name = os.path.basename(live)
-        ratio = (live_n or 0) / prev_n if prev_n else None
+        settled = (_settled_boards(live, fam)
+                   if prev_n and os.path.exists(live) else None)
+        if settled is not None:
+            lv, pv = _board_rows(live), _board_rows(prev)
+            live_n, carried = lv["rows"], lv["carried"]
+            got = sum(lv["fresh"].get(b, 0) for b in settled)
+            base = sum(pv["every"].get(b, 0) for b in settled)
+            thin = base < SETTLED_MIN_PREV_ROWS
+            v.update(basis="settled-thin" if thin else "settled",
+                     settled_boards=len(settled), settled_fresh=got,
+                     settled_prev=base, oldest_carried=lv["oldest"])
+            if thin:
+                # Too few .prev rows under the settled boards to judge
+                # them: the whole-file floor only, never their ratio.
+                what = (f"thin sample ({len(settled):,} boards settled this "
+                        f"run, {got:,} fresh rows vs {base:,} for them in "
+                        f".prev, under the {SETTLED_MIN_PREV_ROWS:,}-row "
+                        f"floor) -- judged on the whole file: {live_n:,} "
+                        f"rows vs {prev_n:,} in .prev")
+                got, base = live_n, prev_n
+            else:
+                what = (f"{got:,} fresh rows on the {len(settled):,} boards "
+                        f"settled this run vs {base:,} for the same boards "
+                        f"in .prev")
+        else:
+            live_n = _count_lines(live)
+            # Only a carrying family (one that writes a sidecar, even a
+            # stale one) can have carried rows: nothing else pays the pass.
+            carried = (_count_marked(live) if live_n
+                       and os.path.exists(_sidecar_path(live, fam)) else 0)
+            got, base = live_n, prev_n
+            v["basis"] = "file"
+            what = (f"{live_n:,} rows vs {prev_n:,} in .prev"
+                    if live_n is not None and prev_n
+                    else f"{live_n} rows vs {prev_n} in .prev")
+        fresh = None if live_n is None else live_n - carried
+        v.update(live_rows=live_n, fresh=fresh, carried=carried)
+        tally = ("" if fresh is None
+                 else f"fresh={fresh:,} carried={carried:,}")
+        age = _age_days(v.get("oldest_carried"))
+        if age is not None:
+            tally += (f"; oldest carried row seen {v['oldest_carried']} "
+                      f"({age}d old)")
+        ratio = (got or 0) / base if base else None
+        pct = f" ({ratio:.0%})" if ratio is not None else ""
+        file_ok = live_n is not None and live_n >= floor * (prev_n or 0)
+        if v["basis"] == "settled" and file_ok is False \
+                and (not base or got >= floor * base):
+            # The settled boards pass; the file as a whole does not.
+            tally += f"; settled boards alone {got:,} vs {base:,}"
+            what = (f"the whole file's {live_n:,} rows vs {prev_n:,} in "
+                    f".prev ({live_n / prev_n:.0%}; the carry is short)")
+            pct, got, base = "", live_n, prev_n
         if not prev_n:
             v["verdict"] = "new"
-        elif live_n is not None and live_n >= floor * prev_n:
+        elif got is not None and file_ok \
+                and (not base or got >= floor * base):
             v["verdict"] = "ok"
-            say(f"[rowcheck] {name}: {live_n:,} rows vs {prev_n:,} in .prev "
-                f"({ratio:.0%}) ok")
+            say(f"[rowcheck] {name}: {what}{pct} ok  {tally}")
         elif not SHRINK_GUARD:
             v["verdict"] = "shrunk"
-            say(f"ROWCHECK SHRUNK {name}: {live_n} vs {prev_n:,} "
-                f"(RUN_ALL_SHRINK_GUARD=0 — building from it anyway)")
+            say(f"ROWCHECK SHRUNK {name}: {what}{pct} "
+                f"(RUN_ALL_SHRINK_GUARD=0 — building from it anyway)  "
+                f"{tally}")
         elif ino is not None and _ino(prev) != ino:
             v["verdict"] = "prev-mismatch"
-            say(f"ROWCHECK SHRUNK {name}: {live_n} vs {prev_n:,} in "
-                f"{os.path.basename(prev)} — but that .prev is not the file "
-                f"this run rotated (inode changed), so NOT falling back to it")
+            say(f"ROWCHECK SHRUNK {name}: {what}{pct} — but "
+                f"{os.path.basename(prev)} is not the file "
+                f"this run rotated (inode changed), so NOT falling back to it"
+                f"  {tally}")
         else:
-            v["verdict"] = "fallback"
-            if live_n is not None:
-                # link, THEN replace: the live name is never missing, so a
-                # kill between the two leaves live=partial and prev intact.
-                # logs/shrunk/ is outside every *.jsonl glob -- a sibling
-                # <name>.shrunk.jsonl would be read as a new source by
-                # contract_common.norm_files and the contract builders.
-                os.makedirs(SHRUNK_DIR, exist_ok=True)
-                shr = os.path.join(SHRUNK_DIR, f"{name}.{_run['run_id']}")
-                if os.path.exists(shr):
-                    os.remove(shr)
-                try:
-                    os.link(live, shr)
-                except OSError:
-                    shutil.copy2(live, shr)
-                v["partial_kept"] = shr
-            os.replace(prev, live)
+            shr = _fallback_move(live, prev, v)
             say(f"ROWCHECK FALLBACK {name}: "
-                + (f"{live_n:,} rows vs {prev_n:,} in .prev ({ratio:.0%}) is "
-                   f"below the {floor:.0%} floor"
+                + (f"{what}{pct} is below the {floor:.0%} floor ({tally})"
                    if live_n is not None else f"missing after its fetch "
                    f"(.prev had {prev_n:,} rows)")
                 + " — building from the PREVIOUS generation"
                 + (f"; the partial is at logs/shrunk/{os.path.basename(shr)}"
-                   if live_n is not None else ""))
+                   if shr else ""))
         _rowcheck[live] = v
         _state_write(rowcheck=dict(_rowcheck))
+        _gen_rowcheck(live, v)
         return v
+
+
+def _fallback_move(live, prev, v):
+    """THE fallback: keep the live partial in logs/shrunk/, then move the
+    .prev over the live name; verdict "fallback".  Returns the partial's
+    path (None when there was no live file, or it could not be kept).
+    Caller holds _critical.
+
+    link, THEN replace: the live name is never missing, so a kill between
+    the two leaves live=partial and prev intact.  logs/shrunk/ is outside
+    every *.jsonl glob -- a sibling <name>.shrunk.jsonl would be read as a
+    new source by contract_common.norm_files and the contract builders.
+    Keeping the partial is best effort (2026-11-25, B8): failing to keep a
+    copy for inspection must not stop the move that protects the build."""
+    v["verdict"] = "fallback"
+    shr = None
+    if os.path.exists(live):
+        name = os.path.basename(live)
+        try:
+            os.makedirs(SHRUNK_DIR, exist_ok=True)
+            shr = os.path.join(SHRUNK_DIR, f"{name}.{_run['run_id']}")
+            if os.path.exists(shr):
+                os.remove(shr)
+            try:
+                os.link(live, shr)
+            except OSError:
+                shutil.copy2(live, shr)
+            v["partial_kept"] = shr
+        except OSError as e:
+            say(f"[rowcheck] WARN could not keep the {name} partial: {e}")
+            shr = None
+    os.replace(prev, live)
+    return shr
+
+
+def _sweep_fallback(live, prev, ch, fam, ino, strict, err):
+    """The sweep's row check RAISED (spec 2026-11-25 B8).  It used to build
+    from the file as is -- the one path where a generation nobody could
+    judge went into the master unchecked.  Now it takes _check_pair's
+    fallback: the .prev, when it exists and is the file this run rotated
+    (never a mismatched one); with no usable .prev there is nothing safer
+    than the live file, so that is built, and said."""
+    why = f"{type(err).__name__}: {err}"
+    name = os.path.basename(live)
+    with _critical:
+        if live in _rowcheck:
+            return _rowcheck[live]
+        v = {"family": fam, "chain": ch, "prev": prev,
+             "floor": max(SHRINK_FLOORS.get(fam, SHRINK_FLOOR),
+                          SHRINK_FLOOR_STRICT if strict else 0.0),
+             "prev_rows": None, "live_rows": None, "error": why[:300],
+             "basis": "error", "fresh": None, "carried": None}
+        if not os.path.exists(prev):
+            if ino is not None and _ino(live) == ino:
+                v["verdict"] = "fallback"   # it raised after the move
+                say(f"ROWCHECK FALLBACK {name}: the check raised ({why}) "
+                    f"after its .prev was already restored")
+            else:
+                v["verdict"] = "error"
+                say(f"[rowcheck] WARN could not check {name}: {why} — and "
+                    f"there is no .prev to fall back to: building from it "
+                    f"as is")
+        elif ino is not None and _ino(prev) != ino:
+            v["verdict"] = "prev-mismatch"
+            say(f"[rowcheck] WARN could not check {name}: {why} — its .prev "
+                f"is not the file this run rotated (inode changed), so NOT "
+                f"falling back to it: building from it as is")
+        else:
+            try:
+                shr = _fallback_move(live, prev, v)
+                say(f"ROWCHECK FALLBACK {name}: could not be checked ({why})"
+                    f" — building from the PREVIOUS generation"
+                    + (f"; the live file is at logs/shrunk/"
+                       f"{os.path.basename(shr)}" if shr else ""))
+            except OSError as e:
+                v["verdict"] = "error"
+                say(f"[rowcheck] WARN could not check {name}: {why}, nor "
+                    f"restore its .prev ({e}) — building from it as is")
+        _rowcheck[live] = v
+        _state_write(rowcheck=dict(_rowcheck))
+        _gen_rowcheck(live, v)
+        return v
+
+
+# ---- the generation ledger + STALE-GEN (spec 2026-11-25 D, 9b) -------------
+# logs/generations.json, {jsonl basename: entry}:
+#   data_date      the date of the data the build reads from that file
+#   fallbacks      consecutive runs whose row check FELL BACK (restored .prev);
+#                  0 again on a passing check
+#   last_fresh_ok  the last run that brought fresh data: a passing check with
+#                  fresh rows > 0 that was not settled-thin (a carrying family
+#                  must settle boards holding >= SETTLED_MIN_PREV_ROWS .prev
+#                  rows -- narrower than spec 9b's ">= 1 board", fix round 1);
+#                  for a contract_norm file no row check covers, the last ok
+#                  fetch (the fetch-ok ledger) -- and a derived file only on a
+#                  run where one of its producers ran
+#   fresh/carried  the night's own rows -- for a FALLBACK the partial it
+#                  rejected; null for a file no row check counted (counting
+#                  every contract_norm file would re-read ~10 GB at
+#                  @refresh_end, on the critical path)
+# Seeding: an entry is CREATED from what the file itself says -- a fallback's
+# restored generation keeps its own mtime date, a contract_norm file the
+# ledger's last_ok (else its mtime) -- so its age is true from the first
+# night; the consecutive FALLBACKs before the ledger existed are history
+# nobody counted (personio's seven from 11-17 on start at 1).  An entry never
+# escalates on the run that created it: the first night (no generations.json
+# yet) escalates nothing and says so.
+
+def _today():
+    return datetime.now().date()
+
+
+def _date_of(path):
+    """The local date of `path`'s mtime (ISO), None when it is missing."""
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(path)).date() \
+            .isoformat()
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _gen_reset():
+    """Forget the in-memory ledger; the next use re-reads the file."""
+    _gen.clear()
+    del _stale_gen[:]
+    del _stale_gen_ack[:]
+
+
+def _gen_state():
+    """The ledger, loaded once per run.  `new` = entries this run created;
+    `touched` = entries this run judged (the STALE-GEN candidates)."""
+    if "data" not in _gen:
+        data, seeding = {}, None
+        try:
+            with open(GENERATIONS_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
+        except FileNotFoundError:
+            seeding = "does not exist yet"
+        except (OSError, ValueError) as e:
+            data, seeding = {}, f"is unreadable ({type(e).__name__}: {e})"
+        if seeding:
+            say(f"[generations] {os.path.relpath(GENERATIONS_FILE, BASE)} "
+                f"{seeding}: seeding it from this run's row checks and the "
+                f"fetch-ok ledger; nothing escalates before the next run")
+        _gen.update(data=data, new=set(), touched=set())
+    return _gen
+
+
+def _gen_entry(g, name, seed):
+    e = g["data"].get(name)
+    if not isinstance(e, dict):
+        g["new"].add(name)
+        e = {"data_date": seed, "fallbacks": 0, "last_fresh_ok": seed,
+             "fresh": None, "carried": None}
+    g["touched"].add(name)
+    return dict(e)
+
+
+def _gen_write(g):
+    _atomic_json(GENERATIONS_FILE, dict(sorted(g["data"].items())))
+
+
+def _gen_rowcheck(live, v):
+    """Fold one row-check verdict into the ledger.  The caller holds
+    _critical.  Never raises: bookkeeping must not cost the build."""
+    try:
+        g = _gen_state()
+        name, today = os.path.basename(live), _today().isoformat()
+        verdict = v.get("verdict")
+        # The data's own date: the .prev's while it is there, else the live
+        # file's -- after a fallback that IS the restored .prev, mtime kept.
+        e = _gen_entry(g, name, _date_of(v.get("prev")) or _date_of(live))
+        thin = v.get("basis") == "settled-thin"
+        if verdict == "fallback":
+            # The file WAS restored -- a thin run whose whole file collapsed
+            # (the carry short) counts like any other.
+            e["fallbacks"] = int(e.get("fallbacks") or 0) + 1
+        elif verdict in ("ok", "new"):
+            if not thin:            # a thin pass neither resets nor counts
+                e["fallbacks"] = 0
+            # Fresh data only when there was some (fresh > 0) and the sample
+            # was judged: a thin run, or a whole-file pass whose every row was
+            # carried, brought nothing new.
+            if not thin and (v.get("fresh") or 0) > 0:
+                e["data_date"] = e["last_fresh_ok"] = today
+        else:       # shrunk / prev-mismatch / error: tonight's file, unjudged
+            e["data_date"] = today
+        e["fresh"], e["carried"] = v.get("fresh"), v.get("carried")
+        g["data"][name] = e
+        _gen_write(g)
+    except Exception as ex:  # noqa: BLE001
+        say(f"[generations] WARN {os.path.basename(live)} not recorded: "
+            f"{type(ex).__name__}: {ex}")
+
+
+def _gen_ledger(results, led, recs=()):
+    """Fold the fetch-ok statuses of the contract_norm files no row check
+    judged this run: ok = fresh today (fallbacks 0); restored (a derived
+    file whose raw dump fell back) = one more FALLBACK; zero / frozen /
+    failed change nothing, so last_fresh_ok ages.  A DERIVED_FETCH file none
+    of whose producers ran this run (in `recs` with a status) is not judged
+    at all: the fetch-ok ledger calls it "frozen" on an --only run, with
+    ATS_WORKABLE=0, or on a --build-only re-entry, and judging that would be
+    a false STALE-GEN -- or, for a carried FALLBACK, a second count of the
+    interrupted run's.  Never raises."""
+    try:
+        with _critical:
+            _gen_ledger_locked(results, led, recs)
+    except Exception as ex:  # noqa: BLE001
+        say(f"[generations] WARN contract_norm entries not recorded: "
+            f"{type(ex).__name__}: {ex}")
+
+
+def _gen_ledger_locked(results, led, recs):
+    g = _gen_state()
+    today = _today().isoformat()
+    judged = {os.path.basename(x) for x in _rowcheck}
+    ran = {r["step"] for r in recs if _has_status(r)}
+    for name, status in sorted(results.items()):
+        q = os.path.join(NORM, name)
+        if name in judged or not os.path.exists(q):
+            continue
+        if name in DERIVED_FETCH and not ran & set(DERIVED_FETCH[name][0]):
+            continue
+        e = _gen_entry(g, name, str(((led or {}).get(name) or {}).get(
+            "last_ok") or "")[:10] or _date_of(q))
+        if status == "ok":
+            e["fallbacks"] = 0
+            e["data_date"] = e["last_fresh_ok"] = today
+        elif status == "restored":
+            e["fallbacks"] = int(e.get("fallbacks") or 0) + 1
+        g["data"][name] = e
+    _gen_write(g)
+
+
+def _retired_norm():
+    """contract_common.retired_files(NORM) -- {} if it cannot be read."""
+    try:
+        import contract_common
+        return contract_common.retired_files(NORM)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _stale_gen_acks(today):
+    """-> ({file: (until, reason)} in force on `today`, {file: (until,
+    reason)} expired) from STALE_GEN_ACK_FILE.
+
+    Added 2026-12-20.  jobgether (Cloudflare wall from 12-14) and icims
+    (iCIMS's platform 504s from 12-18) failed every night through STALE-GEN
+    until retirement -- known causes nobody can fix from here, and a FAILED
+    that is always on teaches everyone to skim past FAILED.  Fails safe: no
+    file acknowledges nothing; an unreadable file, or an entry without an
+    ISO `until` and a reason, acknowledges nothing and says so."""
+    path = os.environ.get("RUN_ALL_STALE_ACK") or STALE_GEN_ACK_FILE
+    name = os.path.basename(path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            raise ValueError("not a JSON object")
+    except FileNotFoundError:
+        return {}, {}
+    except (OSError, ValueError) as e:
+        say(f"[generations] WARN {name} unreadable ({type(e).__name__}: "
+            f"{e}): no STALE-GEN is acknowledged")
+        return {}, {}
+    live, expired = {}, {}
+    for f, e in raw.items():
+        if str(f).startswith("_"):
+            continue
+        try:
+            until = datetime.strptime(str((e or {}).get("until")),
+                                      "%Y-%m-%d").date()
+            reason = str((e or {}).get("reason") or "").strip()
+            if not reason:
+                raise ValueError("no reason")
+        except (AttributeError, TypeError, ValueError) as ex:
+            say(f"[generations] WARN {name}: entry {f!r} ignored "
+                f"({type(ex).__name__}: {ex}) -- it needs an ISO `until` "
+                f"and a `reason`")
+            continue
+        (live if today <= until else expired)[f] = (until.isoformat(),
+                                                    reason)
+    return live, expired
+
+
+def _stale_gen_check():
+    """STALE-GEN: each file this run judged whose generation is stale --
+    >= STALE_GEN_FALLBACKS consecutive FALLBACKs, or >= STALE_GEN_DAYS since
+    its last fresh ok.  Each one ESCALATES: `stale_gen:<file>` in _failed,
+    so run_all exits 1 (and the chain records a FAILED night).  Not
+    escalated: an entry this run created (seeded -- on the first night,
+    every entry; a [generations] line says so instead), and a contract_norm
+    source contract_common.retired_files already leaves out of every build.
+    An entry stale_gen_ack.json acknowledges (_stale_gen_acks) is a WARN in
+    _stale_gen_ack instead, until its date; an expired one escalates and a
+    [generations] line says the acknowledgement ran out.
+    Carried-row age is reported by the row check, never escalated.  Runs at
+    @refresh_end, after the sweep and the fetch-ok ledger.  -> the
+    "<file>: <reason>" list (_stale_gen, for the summary).  Never raises."""
+    out, acked = [], []
+    try:
+        with _critical:
+            g = _gen_state()
+            seen = [(name, dict(g["data"].get(name) or {}), name in g["new"])
+                    for name in sorted(g["touched"])]
+        today = _today()
+        retired = _retired_norm()
+        acks, expired = _stale_gen_acks(today)
+        for name, e, created in seen:
+            why = []
+            n = int(e.get("fallbacks") or 0)
+            if n >= STALE_GEN_FALLBACKS:
+                why.append(f"{n} consecutive fallbacks")
+            age = _age_days(e.get("last_fresh_ok"), today)
+            if age is not None and age >= STALE_GEN_DAYS:
+                why.append(f"no fresh data for {age} days")
+            if not why or name in retired:
+                continue
+            reason = "; ".join(why)
+            if created:
+                say(f"[generations] {name}: first record, seeded as "
+                    f"'{reason}' — not escalated on the run that created it")
+                continue
+            if name in acks:
+                until, why_ack = acks[name]
+                acked.append(f"{name}: {reason} -- acknowledged until "
+                             f"{until}: {why_ack}")
+                continue
+            if name in expired:
+                until, why_ack = expired[name]
+                say(f"[generations] {name}: the STALE-GEN acknowledgement "
+                    f"expired {until} ({why_ack}) -- escalating")
+            out.append(f"{name}: {reason}")
+            with _failed_lock:
+                _failed[f"stale_gen:{name}"] = reason
+    except Exception as ex:  # noqa: BLE001
+        say(f"[generations] WARN the STALE-GEN check failed: "
+            f"{type(ex).__name__}: {ex}")
+    _stale_gen[:] = out
+    _stale_gen_ack[:] = acked
+    return out
 
 
 def _rowcheck_fn(chain):
@@ -1639,25 +2735,92 @@ def _rowcheck_fn(chain):
     fallback lands BEFORE the miner and the build sheet read the file."""
     def _fn():
         for live, prev, ch, fam, ino in _rotated_pairs(chain):
-            _check_pair(live, prev, ch, fam, strict=False, ino=ino)
-    return _fn
+            # strict when a fetch of this chain was cut by its deadline
+            _check_pair(live, prev, ch, fam, strict=ch in _deadline_cut,
+                        ino=ino)
+    return _plan_tag(_fn, "rowcheck:" + chain)
+
+
+# --resume and FALLBACK verdicts (spec 2026-11-25 B7).  chain -> (live path,
+# the interrupted run's id) for every rotated pair that run already fell
+# back.  A fallback MOVED the .prev over the live name: the live file IS the
+# previous, complete generation now, and the partial it replaced is in
+# logs/shrunk/.  That chain's fetch rows had ENDED -- finished (the in-chain
+# row check runs after them) or aborted (the refresh_end sweep judges the
+# chains that died before their own check) -- but not necessarily
+# completed, and a resume that re-ran them would append onto the restored
+# file: a mixed file the next row check calls "new" (its .prev is gone)
+# and ships.  So the family ships the previous generation this run (the
+# cost of the fallback, as on the night itself), never a mix.  _dag_execute skips
+# that chain's rows BEFORE its rowcheck_<x> row (the fetchers) instead; the
+# row check keeps the carried verdict, the rows after it (getro's and
+# lever's miners) re-derive from the restored file -- a run killed
+# mid-miner must not ship half a mined file -- and the sheet builds from it.
+# Only fallbacks are carried: an "ok" chain re-runs and is checked again.
+_resume_skip = {}
+
+
+def _carry_fallbacks(prev):
+    """--resume: carry the interrupted run's FALLBACK verdicts into this
+    run (marker + _rowcheck, so the row check keeps them and the summary
+    reports them) and mark their chains for _dag_execute to skip."""
+    chain_of = {x[0]: x[2] for x in prev.get("rotated") or [] if len(x) > 2}
+    fb = {live: v for live, v in (prev.get("rowcheck") or {}).items()
+          if isinstance(v, dict) and v.get("verdict") == "fallback"}
+    if not fb:
+        return
+    _state["rowcheck"] = dict(fb)
+    _rowcheck.update(fb)
+    for live, v in fb.items():
+        ch = v.get("chain") or chain_of.get(live)
+        if ch:
+            _resume_skip[ch] = (live, prev.get("run_id"))
+
+
+def _resume_skipped(row):
+    """True (and recorded "skipped", with the reason) for a fetch row of a
+    chain _carry_fallbacks marked: a refresh row that comes before the
+    chain's rowcheck_<x> row (every row, if it has none)."""
+    hit = _resume_skip.get(row.chain) if row.cls == "refresh" else None
+    if hit is None:
+        return False
+    tr = _dag.get("tracker")
+    ids = tr.ids.get(row.chain, []) if tr is not None else []
+    rc = next((i for i, rid in enumerate(ids)
+               if rid.split("/", 1)[1].startswith("rowcheck_")), len(ids))
+    if row.id in ids and ids.index(row.id) >= rc:
+        return False
+    live, rid = hit
+    say(f"[{row.chain}] RESUME SKIP {row.name}: ROWCHECK FALLBACK "
+        f"(carried) {os.path.basename(live)} "
+        f"fell back to its .prev generation in run {rid}, so the live file "
+        f"IS that restored generation -- resuming the fetch would append "
+        f"onto old data; kept as is (verdict FALLBACK carried)")
+    _record(row.chain, row.to_step(), "skipped", 0, time.time())
+    return True
 
 
 def _rowcheck_sweep():
     """After the refresh join: the pairs whose chain aborted before its own
     row check (or, under --build-only, every carried pair).  Strict floor --
     a chain that did not finish cleanly is the likeliest to have left a
-    partial generation.  Never raises: a failure here must not cost the
+    partial generation.  A check that RAISES falls back to the .prev
+    (_sweep_fallback, B8).  Never raises: a failure here must not cost the
     build tail."""
     for live, prev, ch, fam, ino in _rotated_pairs():
         if live in _rowcheck:
             continue
+        strict = _chain_ok.get(ch) is not True or ch in _deadline_cut
         try:
-            _check_pair(live, prev, ch, fam,
-                        strict=_chain_ok.get(ch) is not True, ino=ino)
+            _check_pair(live, prev, ch, fam, strict=strict, ino=ino)
         except Exception as e:  # noqa: BLE001
-            say(f"[rowcheck] WARN could not check {os.path.basename(live)}: "
-                f"{type(e).__name__}: {e} — building from it as is")
+            try:
+                _sweep_fallback(live, prev, ch, fam, ino, strict, e)
+            except Exception as e2:  # noqa: BLE001
+                say(f"[rowcheck] WARN could not check "
+                    f"{os.path.basename(live)}: {type(e).__name__}: {e}; "
+                    f"fallback failed too ({type(e2).__name__}: {e2}) — "
+                    f"building from it as is")
 
 
 def _prune_prev(why):
@@ -1702,9 +2865,10 @@ def _disk_guard(stop):
 
     The 2026-09-14 build tail was saved by a hand-run Monitor doing exactly
     this: free fell to 4.85 GB with bh_build_combined at a 33 GB footprint,
-    SIGSTOP held it for 92 min, and it finished normally.  No build step has a
-    hard_timeout, so a pause cannot trip a watchdog.  Outside the build phase
-    it only warns."""
+    SIGSTOP held it for 92 min, and it finished normally.  A pause cannot
+    trip a watchdog: every pause and resume is noted in _paused, and
+    run_step's hard_timeout and whole-step deadline clocks leave that time
+    out.  Outside the build phase it only warns."""
     paused = {}          # pid -> (t_paused, step)
     pruned = False
     last_note = 0.0
@@ -1729,6 +2893,7 @@ def _disk_guard(stop):
                     os.kill(pid, signal.SIGSTOP)
                 except OSError:
                     continue
+                _pause_note(pid, True, now)
                 paused[pid] = (now, v[1])
                 say(f"[disk] GUARD {free:.1f} GB free < {DISK_PAUSE_GB:.0f}"
                     f" — PAUSED {v[1]} (SIGSTOP)")
@@ -1741,6 +2906,7 @@ def _disk_guard(stop):
                     os.kill(pid, signal.SIGCONT)
                 except OSError:
                     pass
+                _pause_note(pid, False)
                 say(f"[disk] GUARD {free:.1f} GB free — resumed {name} after "
                     f"{(now - t) / 60:.0f} min")
                 paused.pop(pid)
@@ -1755,6 +2921,7 @@ def _disk_guard(stop):
                         os.kill(pid, sig)
                     except OSError:
                         pass
+                _pause_note(pid, False)
                 paused.pop(pid)
             elif now - last_note > 300:
                 sw = _swap_gb()
@@ -1808,10 +2975,8 @@ def _on_signal(signum, _frame):
         for pr in procs:
             # CONT too: a child the disk guard SIGSTOP'd cannot act on TERM.
             for sig in (signal.SIGTERM, signal.SIGCONT):
-                try:
-                    pr.send_signal(sig)
-                except OSError:
-                    pass
+                # Group-wide: steps own their session, so pool workers die too.
+                _sig_group(pr, sig)
         # Poll waitpid(WNOHANG) directly, NOT Popen.wait(timeout).  During the
         # build tail the MAIN thread -- the one running this handler -- is
         # itself parked inside that child's Popen.wait(), holding its
@@ -1843,14 +3008,24 @@ def _on_signal(signum, _frame):
         for pid in list(_active):
             if pid not in pending:
                 _active.pop(pid, None)
-        if _state.get("run_id"):
+        if _state.get("run_id") and _run["phase"] == "done":
+            # B10: only the reports were left (they run after @done).  The
+            # master, summary and last_success are written, so the night is
+            # finished: "interrupted" here -- with the rotated pairs still
+            # in the marker -- would make _past_rotation REFUSE the next
+            # bare run over a run that needs no re-entry.
+            _state_write(reports_interrupted_utc=_now())
+            os.write(2, b"[run_all] stopped during the reports, after the "
+                        b"run finished; the marker stays at phase done\n")
+        elif _state.get("run_id"):
             # No run_id = the marker for THIS run was never initialised (a
             # signal during the guard or preflight): the previous run's marker
             # is still on disk and must not be overwritten.
             _state_write(phase="interrupted", interrupted_phase=_run["phase"],
                          interrupted_utc=_now())
-        os.write(2, (f"[run_all] stopped during {_run['phase']}; the next "
-                     f"run_all will name the re-entry\n").encode())
+        if _run["phase"] != "done":
+            os.write(2, (f"[run_all] stopped during {_run['phase']}; the next "
+                         f"run_all will name the re-entry\n").encode())
     finally:
         os._exit(code)
 
@@ -1890,8 +3065,13 @@ def _norm_sizes():
     return out
 
 
-def _log_grep(step_name, pattern):
-    """Last line matching `pattern` in the tail of logs/<step>.log."""
+def _log_grep(step_name, pattern, this_attempt=False):
+    """Last line matching `pattern` in the tail of logs/<step>.log.
+
+    this_attempt: only look after the latest "=== [step] attempt" marker.  The
+    logs accumulate across runs, so without it a step that printed no tally
+    this time would be judged on a previous run's.
+    """
     try:
         with open(os.path.join(LOGS, step_name + ".log"), "rb") as f:
             f.seek(0, os.SEEK_END)
@@ -1899,8 +3079,61 @@ def _log_grep(step_name, pattern):
             body = f.read().decode("utf-8", "replace")
     except OSError:
         return ""
+    if this_attempt:
+        # The OPENING marker ("=== [step] attempt N <iso time> ==="), not the
+        # closing "... attempt N exit RC ===" that follows every attempt.
+        starts = [m.start() for m in re.finditer(
+            r"=== \[" + re.escape(step_name) + r"\] attempt \d+ \d{4}-", body)]
+        if not starts:
+            return ""
+        body = body[starts[-1]:]
     hits = [ln.strip() for ln in body.splitlines() if re.search(pattern, ln)]
     return hits[-1] if hits else ""
+
+
+def _report_proc(label, argv, timeout, capture=False):
+    """One report subprocess (spec 2026-11-25 B10), supervised like a step's
+    child: its own session, started under _spawn_lock (none starts once
+    shutdown began) and listed in _active, so _on_signal TERMs its whole
+    group -- these used to be bare subprocess.run calls a SIGTERM to
+    run_all never reached, left running after it exited.  Past its timeout
+    it gets TERM, TERM_GRACE, then KILL.  Not written into the marker's
+    children (_state_write filters tag "report"): by now the night is done,
+    and a report still reading the master must not make the next run's
+    guard refuse.  Returns (rc, stdout -- captured only when `capture`);
+    rc is None when it did not start or was killed at its timeout."""
+    with _spawn_lock:
+        if _stopping.is_set():
+            return None, ""
+        try:
+            proc = subprocess.Popen(
+                [PY] + list(argv), cwd=BASE, text=True,
+                stdout=subprocess.PIPE if capture else None,
+                stderr=subprocess.PIPE if capture else None,
+                start_new_session=True)
+        except OSError as e:
+            say(f"[report] {label} did not start: {e}")
+            return None, ""
+        _active[proc.pid] = ("report", label, proc, list(argv), time.time())
+    try:
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            say(f"[report] {label} exceeded its {_dur(timeout)} timeout — "
+                f"terminating")
+            _sig_group(proc, signal.SIGTERM)
+            try:
+                out, _ = proc.communicate(timeout=TERM_GRACE)
+            except subprocess.TimeoutExpired:
+                _sig_group(proc, signal.SIGKILL)
+                out, _ = proc.communicate()
+            return None, out or ""
+    finally:
+        _active.pop(proc.pid, None)
+    return proc.returncode, out or ""
+
+
+VERIFY_KEYS_TIMEOUT = 1800      # seconds; a test seam
 
 
 def _verify_keys():
@@ -1911,18 +3144,22 @@ def _verify_keys():
         return None
     out = os.path.join(LOGS, ".verify_keys.jsonl")
     try:
-        r = subprocess.run([PY, "extract_baseline_keys.py", "--out", out],
-                           cwd=BASE, capture_output=True, text=True,
-                           timeout=1800)
-        txt = r.stdout
-    except (OSError, subprocess.SubprocessError) as e:
-        say(f"KEYS: verification did not run ({e})")
-        return None
+        rc, txt = _report_proc("extract_baseline_keys",
+                               ["extract_baseline_keys.py", "--out", out],
+                               VERIFY_KEYS_TIMEOUT, capture=True)
     finally:
         try:
             os.remove(out)
         except OSError:
             pass
+    if rc is None or rc < 0:
+        # Not started, killed at its timeout, or killed by a signal: there
+        # are no counts to report -- "KEYS: None master rows, None blank"
+        # read like a verdict.
+        say(f"KEYS: verification did not run ("
+            + ("timed out or did not start" if rc is None
+               else f"killed by signal {-rc}") + ")")
+        return None
 
     def num(label):
         m = re.search(rf"{label}\s+([\d,]+)", txt)
@@ -1935,6 +3172,322 @@ def _verify_keys():
         f"{blank} blank, {dup} dup"
         + ("" if ok else "  — the self-check did NOT pass"))
     return {"rows": rows, "blank": blank, "dup": dup, "self_check": ok}
+
+
+# "0 rows" in any of the shapes the fetchers print: "0 rows written",
+# "0 job rows", "'rows': 0" (a DONE dict), "rows=0".
+_ZERO_RE = re.compile(r"\b0 (?:job )?rows\b|['\"]rows['\"]:\s*0\b|\brows=0\b")
+_ERR_KEYS_RE = re.compile(r"['\"](live|err|errors|failed|errored)['\"]:\s*(\d+)")
+
+
+def _zero_steps(recs, medians):
+    """Steps that SUCCEEDED, normally take real time, and say they got 0 rows.
+
+    The case SILENT cannot see: a step with no out= (or one that rewrote its
+    file unchanged).  themuse on 2026-11-09 burned 5,409s, logged "0 rows
+    written this run (... 352 failed queries)", exited 0 and was recorded ok.
+    """
+    out = []
+    for r in recs:
+        if r["outcome"] not in ("ok", "tolerated", "partial"):
+            continue
+        if medians.get(r["step"], 0) < 60:
+            continue
+        last = r.get("last") or ""
+        if _ZERO_RE.search(last):
+            out.append(f"{r['step']} ({r['secs']:.0f}s, {r['outcome']}): "
+                       f"{last[:120]}")
+    return out
+
+
+FETCH_OK_FILE = os.path.join(NORM, "_fetch_ok.json")
+
+
+def record_fetch_ok(path, results, today):
+    """Merge {jsonl_name: status} into the fetch-ok ledger at `path`.
+
+    status is ok|zero|frozen|failed|restored.  last_ok moves to `today` only on
+    ok; any other status keeps the previous last_ok (None if never ok), so
+    bh_build_combined.clamp_seen can cap seen_on there.  Files this run did not
+    touch keep their entry.  Atomic: tmp + os.replace."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            led = json.load(f)
+        if not isinstance(led, dict):
+            led = {}
+    except (OSError, ValueError):
+        led = {}
+    for name, status in results.items():
+        prev = led.get(name) or {}
+        led[name] = {"last_ok": today if status == "ok" else prev.get("last_ok"),
+                     "last_status": status, "at": today}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(led, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+    return led
+
+
+# Ledgered INCLUDE files no step declares as out=: name -> (producing steps,
+# rowcheck-ed raw dumps).  They take the WORST status of their producers.
+# getro.jsonl / lever.jsonl are rewritten by normalize_mined (build tail, runs
+# AFTER the ledger write, so never in _records) with today's stamp; they inherit
+# their family's fetch step, miner and rowcheck.  If none of a derived file's
+# producers ran (an --only run) the entry is "frozen" with last_ok kept, since
+# normalize_mined restamps those rows anyway.  ats_all_*
+# are written by ats_fetch (seven platforms) / ats_fetch_workable.
+# NOT MAPPED: npo_*.jsonl x8 (npo_fetch.py is run by no run_all step) and
+# successfactors.jsonl (inert, 0 bytes on purpose, EMPTY_OK).
+_ATS7 = ("ashby", "smartrecruiters", "recruitee", "breezy", "bamboohr",
+         "jazzhr", "teamtailor")
+DERIVED_FETCH = {
+    "getro.jsonl": (("getro_fetch_jobs", "contract_mine_getro"),
+                    ("getro_all_jobs.jsonl",)),
+    "lever.jsonl": (("lever_fetch_jobs", "contract_mine_lever"),
+                    ("lever_all_jobs.jsonl",)),
+    **{f"ats_all_{pl}.jsonl": (("ats_fetch",), ()) for pl in _ATS7},
+    "ats_all_workable.jsonl": (("ats_fetch_workable",), ()),
+}
+# Produced by workable_dir_fetch.py: "INCOMPLETE: walk held by pid %s (a
+# standalone walk), skipped".  Matched on the step's last line.
+_HELD_RE = re.compile(r"held by pid", re.I)
+
+
+def _has_status(r):
+    """A step record that says something about its outs: it ran (not
+    skipped / noop / missing-input) and was not held by another walker."""
+    return (r["outcome"] not in ("skipped", "noop", "missing-input")
+            and not _HELD_RE.search(r.get("last") or ""))
+_BAD_ORDER = ("failed", "restored", "zero", "frozen", "ok")
+
+
+def _silent_steps(recs):
+    """Steps that SUCCEEDED and wrote nothing (the SILENT summary flag)."""
+    return [f"{r['step']} ({r['secs']:.0f}s, {r['outcome']}): "
+            f"{(r['last'] or '')[:90]}"
+            for r in recs
+            if r.get("wrote") is False
+            and r["outcome"] in ("ok", "tolerated", "partial")]
+
+
+def _fetch_results(recs, zero, silent, rowcheck, resume=False):
+    """Per-file status from structures run_all already holds (nothing is
+    recomputed).  Non-ok only when: the step failed; the step is ZERO; rowcheck
+    fell back to .prev; or the step's own wrote is False (SILENT, ignored under
+    --resume).  The size-only FROZEN list is NOT an input.  A step that did not
+    run, or skipped because another process holds the walk, leaves the entry
+    unchanged (the file is absent from the result).
+
+    Rotated families too (spec 2026-11-25 D): every JSONL the row check
+    judged gets an entry -- a FALLBACK is "restored" whether or not a step
+    declares the file; a declared out= (BASE family dumps are record outs,
+    _ledgered_out) takes its producers' status; a file no step declares
+    (rippling_tenant_all_jobs.jsonl) takes the status of its chain's steps
+    that ran before the chain's row check."""
+    zero_steps = {z.split(" (")[0] for z in zero}
+    silent_steps = set() if resume else {z.split(" (")[0] for z in silent}
+    restored = {os.path.basename(live) for live, v in rowcheck.items()
+                if v.get("verdict") == "fallback"}
+    rotated = _rotated_names() | {os.path.basename(x) for x in rowcheck}
+
+    def step_status(r):
+        if not _has_status(r):
+            return None
+        if r["outcome"] not in ("ok", "tolerated", "partial"):
+            return "failed"
+        if r["step"] in zero_steps and not resume:
+            return "zero"
+        if r["step"] in silent_steps:
+            return "frozen"
+        return "ok"
+
+    def worse(a, b):
+        if a is None:
+            return b
+        if b is None:
+            return a
+        return a if _BAD_ORDER.index(a) <= _BAD_ORDER.index(b) else b
+
+    res, by_step, by_chain, checked = {}, {}, {}, set()
+    for r in recs:
+        st = step_status(r)
+        by_step[r["step"]] = worse(by_step.get(r["step"]), st)
+        for name in r.get("outs") or ():
+            res[name] = worse(res.get(name), st)
+        tag = r.get("tag")
+        if str(r["step"]).startswith("rowcheck_"):
+            checked.add(tag)
+        elif tag not in checked:
+            by_chain[tag] = worse(by_chain.get(tag), st)
+    for live, v in rowcheck.items():
+        name = os.path.basename(live)
+        if name in rotated and name not in res \
+                and v.get("verdict") != "fallback":
+            st = by_chain.get(v.get("chain"))
+            if st is not None:
+                res[name] = st
+    for name in restored:
+        if name in res or name in DERIVED_FETCH or name in rotated:
+            res[name] = "restored"
+    for name, (steps, raws) in DERIVED_FETCH.items():
+        st = None
+        for s in steps:
+            st = worse(st, by_step.get(s))
+        if any(x in restored for x in raws):
+            st = "restored"
+        elif st is None:
+            st = "frozen"       # no producer ran: last_ok stays where it was
+        res[name] = worse(res.get(name), st)
+    return {k: v for k, v in res.items() if v is not None}
+
+
+def _write_fetch_ok(medians):
+    """Write the ledger BEFORE the build reads it (bh_build_combined clamps
+    from it).  Never raises: a ledger failure must not stop a build."""
+    res = led = None
+    try:
+        with _records_lock:
+            recs = list(_records)
+        res = _fetch_results(
+            recs, _zero_steps(recs, medians), _silent_steps(recs),
+            _rowcheck, _run.get("resume"))
+        led = record_fetch_ok(FETCH_OK_FILE, res,
+                              datetime.now().date().isoformat())
+    except Exception as e:  # noqa: BLE001
+        say(f"[fetch-ok] WARN ledger not written: {type(e).__name__}: {e}")
+    if res is not None:
+        # The contract_norm files no row check judged: their generation
+        # entries come from the statuses just recorded.
+        _gen_ledger(res, led, recs)
+
+
+def _err_rate_steps(recs, floor=0.5):
+    """Steps whose own DONE tally says most targets errored.
+
+    manatal on 2026-11-09: {'live': 51, ..., 'err': 540} -- 91% of its queue
+    failed and the step was recorded `tolerated` with a 429-backoff line as its
+    last word.  The tally is not always the last line, so look in the log too.
+    """
+    out = []
+    for r in recs:
+        if r["outcome"] not in ("ok", "tolerated", "partial"):
+            continue
+        for line in (r.get("last") or "",
+                     _log_grep(r["step"],
+                               r"\bDONE\b.*['\"](err|failed|errored)['\"]:",
+                               this_attempt=True)):
+            got = {}
+            for k, v in _ERR_KEYS_RE.findall(line or ""):
+                got[k] = got.get(k, 0) + int(v)
+            live = got.get("live", 0)
+            err = sum(got.get(k, 0) for k in ("err", "errors", "failed",
+                                              "errored"))
+            if err + live >= 20 and err / (err + live) > floor:
+                out.append(f"{r['step']}: {err} errored vs {live} live "
+                           f"({err / (err + live):.0%}) | {line[:110]}")
+                break
+    return out
+
+
+# The 11 masters the build writes, in the order the finish line lists them.
+MASTERS = ("getro_jobs_master.csv", "lever_jobs_master.csv",
+           "greenhouse_jobs_master.csv", "ashby_jobs_master.csv",
+           "rippling_jobs_master.csv", "personio_jobs_master.csv",
+           "yc_jobs_master.csv", "dover_jobs_master.csv",
+           "notion_jobs_master.csv", "portals_combined_master.csv",
+           "all_jobs_master.csv")
+
+
+def _masters_rebuilt(t0):
+    """{master csv: True when THIS run wrote it} -- mtime at or after the
+    run's start (the test the all_jobs master always had); a master that is
+    missing is False.  Per family (spec 2026-11-25 B13): a fresh
+    all_jobs_master.csv says nothing about whether, say, greenhouse's own
+    master was rebuilt or merged in stale."""
+    out = {}
+    for name in MASTERS:
+        try:
+            out[name] = os.path.getmtime(p(name)) >= t0
+        except OSError:
+            out[name] = False
+    return out
+
+
+# Norm files a step owns that are DECLARED intentionally frozen (the source is
+# gone / superseded): excluded from the FROZEN console line, kept in the
+# summary under `frozen_ok` so the fact stays visible.
+FROZEN_OK = {"smallremote.jsonl", "successfactors.jsonl"}
+SLOW_FACTOR = 3.0
+SLOW_MIN_MEDIAN_S = 30.0   # below this a 3x swing is scheduling noise
+
+
+def _history_slow_medians(n=10, need=3):
+    """{step: median secs} over the step's last `n` history runs in which it
+    SUCCEEDED and `wrote` data (>= `need` such runs).  Unlike _history_medians
+    a run where the step banked nothing (a broken step: yc 427s -> 8,500s,
+    11-16) never becomes the baseline."""
+    by = {}
+    try:
+        with open(HISTORY_FILE, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    h = json.loads(line)
+                except ValueError:
+                    continue
+                for r in h.get("steps") or []:
+                    if r.get("outcome") in ("ok", "tolerated", "partial") \
+                            and r.get("wrote") is True and r.get("secs"):
+                        by.setdefault(r["step"], []).append(float(r["secs"]))
+    except OSError:
+        return {}
+    return {k: statistics.median(v[-n:]) for k, v in by.items()
+            if len(v) >= need}
+
+
+def _slow_steps(recs, slow_medians):
+    """`<step>: <secs>s vs median <m>s` for steps over 3x their wrote-median.
+    A flag, not a failure."""
+    return [f"{r['step']}: {r['secs']:.0f}s vs median "
+            f"{slow_medians[r['step']]:.0f}s"
+            for r in recs
+            if r["outcome"] in ("ok", "tolerated", "partial")
+            and slow_medians.get(r["step"], 0) >= SLOW_MIN_MEDIAN_S
+            and r["secs"] > SLOW_FACTOR * slow_medians[r["step"]]]
+
+
+def _pending_progress(text):
+    """What a capped step's last line says is left: ("count", N) from the
+    leading integer of `N [employer(s)|tenants unreached and] [still] pending`
+    (smaller = progress), or ("page", N) from `walk still pending at page N`
+    (larger = progress); None when neither parses."""
+    m = re.search(r"still pending at page (\d+)", text or "")
+    if m:
+        return ("page", int(m.group(1)))
+    # boards_fetch's himalayas pause: "himalayas walk paused at N/total" --
+    # distinct jobs walked so far (larger = progress; a planned 2-run walk).
+    m = re.search(r"walk paused at (\d+)/", text or "")
+    if m:
+        return ("page", int(m.group(1)))
+    m = re.search(r"(\d+)\s+(?:employers?(?:\(s\))?\s+|tenants?\s+unreached"
+                  r"\s+and\s+)?(?:still\s+)?pending", text or "")
+    return ("count", int(m.group(1))) if m else None
+
+
+def _capped_progressing(flagged, prev_capped):
+    """Subset of `flagged` ("step: last" strings) whose pending figure moved
+    the right way vs the previous run's summary `capped` entry for the step."""
+    prev = {}
+    for e in prev_capped or []:
+        st, _, rest = str(e).partition(": ")
+        prev[st] = _pending_progress(rest)
+    out = []
+    for f in flagged:
+        st, _, rest = f.partition(": ")
+        a, b = _pending_progress(rest), prev.get(st)
+        if a and b and a[0] == b[0] and (
+                a[1] < b[1] if a[0] == "count" else a[1] > b[1]):
+            out.append(f)
+    return out
 
 
 def _summary(t0, t_disc_end, t_refresh_end, growth0, growth1, medians):
@@ -1950,24 +3503,61 @@ def _summary(t0, t_disc_end, t_refresh_end, growth0, growth1, medians):
             and medians.get(r["step"], 0) >= 60
             and r["secs"] < 0.1 * medians[r["step"]]]
     flagged = [f"{r['step']}: {r['last'][:120]}" for r in recs
-               if re.search(r"INCOMPLETE|BUDGET REACHED|still pending",
-                            r.get("last") or "", re.I)]
-    frozen = sorted(n for n in growth1 if growth1[n] == growth0.get(n, -1))
+               if re.search(CAPPED_RE, r.get("last") or "", re.I)]
+    try:
+        with open(SUMMARY_FILE, encoding="utf-8") as _f:
+            _prev_capped = json.load(_f).get("capped")
+    except (OSError, ValueError):
+        _prev_capped = None
+    # Steps nearer done than last night (pending count shrank / walk page
+    # advanced) stay in the summary's `capped` but off the console.
+    capped_prog = _capped_progressing(
+        [f"{r['step']}: {r['last']}" for r in recs
+         if r.get("last") and f"{r['step']}: {r['last'][:120]}" in flagged],
+        _prev_capped)
+    capped_prog = [f for f in flagged
+                   if any(f.startswith(c.partition(": ")[0] + ": ")
+                          for c in capped_prog)]
+    slow = _slow_steps(recs, _history_slow_medians())
+    with _records_lock:
+        owned = set(_owned_norm)
+    frozen_all = sorted(n for n in growth1
+                        if growth1[n] == growth0.get(n, -1) and n in owned)
+    frozen = [n for n in frozen_all if n not in FROZEN_OK]
+    frozen_ok = [n for n in frozen_all if n in FROZEN_OK]
+    zero = _zero_steps(recs, medians)
+    err_rate = _err_rate_steps(recs)
     # Steps that SUCCEEDED and wrote nothing.  This is the per-step version of
     # `frozen` and it is the one worth acting on: `frozen` measures bytes across
     # contract_norm and is mostly noise (legacy files superseded by *_all.jsonl
     # sit there for ever), while this names the step, so "ukg_fetch reported ok
     # and banked nothing" is unmissable.  Steps that declare no out= files are
     # excluded -- they are unknown, not idle.
-    silent = [f"{r['step']} ({r['secs']:.0f}s, {r['outcome']}): "
-              f"{(r['last'] or '')[:90]}"
-              for r in recs
-              if r.get("wrote") is False
-              and r["outcome"] in ("ok", "tolerated", "partial")]
+    silent = _silent_steps(recs)
+    # Sources contract_common.retired_files already leaves out of every
+    # build: their step still runs and still banks nothing, so SILENT and
+    # FROZEN named themuse on every night since 11-09 -- noise (2026-12-20).
+    # Off the console only, for a step whose every out= is retired: the
+    # summary JSON keeps both lists whole, and _fetch_results reads its own
+    # _silent_steps, so the fetch-ok ledger keeps the file retired until its
+    # first ok fetch.  One `retired` line names them instead.
+    retired = _retired_norm()
+    quiet = {r["step"] for r in recs
+             if r.get("outs") and set(r["outs"]) <= set(retired)}
     ran = {r["step"] for r in recs}
+    # NOOP steps by name (B11): "no tenants/<fam>.csv yet" is a success, so
+    # it was only ever a count in the outcomes line -- a family whose miner
+    # stopped producing its list went quiet there for good.
+    noop = {}
+    for r in recs:
+        if r["outcome"] == "noop":
+            noop.setdefault(r["step"], r.get("last") or "")
     say("==== run summary ====")
     say("  outcomes: " + ", ".join(f"{k} {v}" for k, v in sorted(
         counts.items(), key=lambda kv: -kv[1])))
+    if noop:
+        say("  noop: " + ", ".join(f"{k} ({v})" if v else k
+                                   for k, v in noop.items()))
     for r in recs:
         if r["outcome"] not in ("ok", "skipped", "noop"):
             say(f"  {r['outcome'].upper():<10} {r['step']:<26} "
@@ -1977,29 +3567,63 @@ def _summary(t0, t_disc_end, t_refresh_end, growth0, growth1, medians):
         if v["verdict"] != "new":
             say(f"  rowcheck {v['verdict']:<8} {os.path.basename(live):<32} "
                 f"{v['live_rows']} vs {v['prev_rows']} (floor "
-                f"{v['floor']:.0%})")
+                f"{v['floor']:.0%}) fresh={v.get('fresh')} "
+                f"carried={v.get('carried')}"
+                + (f" | {v.get('basis')} {v.get('settled_boards')} boards: "
+                   f"{v.get('settled_fresh')} vs {v.get('settled_prev')}"
+                   + (f", oldest carried {v['oldest_carried']}"
+                      if v.get("oldest_carried") else "")
+                   if v.get("basis") in ("settled", "settled-thin")
+                   else ""))
     if fast:
         say("  FAST (under 10% of the step's usual time — a no-op in "
             "disguise?): " + "; ".join(fast))
     for f in flagged:
-        say(f"  capped: {f}")
-    if silent:
-        say("  SILENT (reported success, wrote no new rows — the shape that "
-            "hid five frozen ATS families for a month):")
-        for f in silent:
-            say(f"    {f}")
-    if frozen:
-        say(f"  append-only files with NO new bytes this run: "
-            f"{', '.join(frozen)}")
+        if f not in capped_prog:
+            say(f"  capped: {f}")
+    for f in slow:
+        say(f"  SLOW {f}")
+    # One line per hit, each carrying its own tag, so discover_full_chain.sh
+    # can copy them to the status file with a plain grep.  The old SILENT
+    # block printed a header plus indented lines, and the chain's grep never
+    # matched either -- the check ran and nobody saw it.
+    for f in silent:
+        if f.split(" (")[0] not in quiet:
+            say(f"  SILENT (reported success, wrote no new rows): {f}")
+    for f in zero:
+        say(f"  ZERO (succeeded with 0 rows; usually does work): {f}")
+    for f in err_rate:
+        say(f"  ERR-RATE (most targets errored): {f}")
+    # One tagged line each, like the flags above, so the chain's status copy
+    # can grep the STALE-GEN token -- adding it to that grep
+    # (discover_full_chain.sh / nightly.py) is Task 13's; until then these
+    # lines reach the status file only through the FAILED steps line.
+    for f in _stale_gen:
+        say(f"  STALE-GEN {f}")
+    for f in _stale_gen_ack:
+        say(f"  STALE-GEN WARN (acknowledged in "
+            f"{os.path.basename(STALE_GEN_ACK_FILE)}, not a failure): {f}")
+    shown = [n for n in frozen if n not in retired]
+    if shown:
+        say(f"  FROZEN (a step owns these and they got NO new bytes): "
+            f"{', '.join(shown)}")
+    if retired:
+        # Worded without a status token (nightly_table.STATUS_TOKENS), so
+        # it stays in the run log and out of the chain status file.
+        say("  retired (left out of every build, not flagged again): "
+            + ", ".join(f"{n} (no ok fetch since {d})"
+                        for n, d in sorted(retired.items())))
     cutoff = _log_grep("all_jobs_build", r"posted-date cutoff") \
         if "all_jobs_build" in ran else ""
     if cutoff:
         say(f"  {cutoff}")
+    # keys: written back by the @verify_keys row, which runs after @done
+    # with the other reports (B10) -- the summary and last_success no
+    # longer wait ~10 min on a read-only check of the master.
     keys = None
     master = p("all_jobs_master.csv")
     rebuilt = os.path.exists(master) and os.path.getmtime(master) >= t0
     if rebuilt:
-        keys = _verify_keys()
         # started_utc = when this master's data was FETCHED (the original
         # run's start for a --resume or --build-only re-entry): it is what
         # discover_full_chain.sh passes as the next new_jobs --since.
@@ -2019,11 +3643,15 @@ def _summary(t0, t_disc_end, t_refresh_end, growth0, growth1, medians):
                     "refresh": round((t_refresh_end - t_disc_end) / 60, 1),
                     "build": round((end - t_refresh_end) / 60, 1)},
         "outcomes": counts, "steps": recs, "rowcheck": _rowcheck,
-        "fast": fast, "capped": flagged, "frozen_norm_files": frozen,
-        "silent_steps": silent,
+        "fast": fast, "capped": flagged, "capped_progressing": capped_prog,
+        "slow": slow, "frozen_norm_files": frozen, "frozen_ok": frozen_ok,
+        "silent_steps": silent, "zero_steps": zero, "err_rate_steps": err_rate,
         "norm_growth_bytes": {n: growth1[n] - growth0.get(n, 0)
                               for n in growth1},
-        "cutoff": cutoff, "keys": keys, "master_rebuilt": rebuilt,
+        "cutoff": cutoff, "keys": keys,
+        "master_rebuilt": _masters_rebuilt(t0),
+        "noop": list(noop), "stale_gen": list(_stale_gen),
+        "stale_gen_ack": list(_stale_gen_ack),
         "failed": dict(_failed), "discovery_failed": dict(_discovery_failed),
     }
     try:
@@ -2156,17 +3784,30 @@ def build_plan(args, fams):
         # 45-minute budget walks the plan over successive nights.  Writes go
         # through candidates_common.locked_merge + an atomic sidecar, which
         # is what makes it safe in `background` below.
-        if "portals" in fams:
+        #
+        # OPT-IN since 2026-12-20 (VENDOR_DIR=1).  45 min of background a
+        # run for 0-11 new SR slugs, and the 3,635 boards only this channel
+        # found put 0 rows into the master (99.4% of their 16,985 postings
+        # date 2012-2025; discovery audit item 3).  The slugs it already
+        # found stay in vendordir_ats_slugs.json, which ats_fetch keeps
+        # reading.
+        if "portals" in fams and os.environ.get("VENDOR_DIR") == "1":
             discover.append(("vendor-dir", [
+                # TTL 14 -> 30 days, 2026-11-10: 24,751 keywords against
+                # ~4,100 queries per 45-min run is ~14.7k per 14 days, so the
+                # pending queue only grew (9,634 -> 14,040 since 10-26) and
+                # the walk could never finish.  Yield is ~9 new slugs a run.
                 Step("vendor_dir_discover",
                      ["vendor_dir_discover.py", "--budget-min",
                       os.environ.get("VENDOR_DIR_BUDGET_MIN") or "45"],
+                     env={"VENDOR_DIR_TTL_DAYS":
+                          os.environ.get("VENDOR_DIR_TTL_DAYS") or "30"},
                      tries=2, ok_rc=(0, 1),
                      hard_timeout=float(os.environ.get("VENDOR_DIR_CEILING")
                                         or 3600)),
             ]))
         # Name -> board guessing for employers the master knows but no ATS
-        # pipe reaches (slug_universe.py; US-leaning only, the user's call).
+        # pipe reaches (slug_universe.py; US-leaning only).
         # MEASURED, and small: ~3 right boards per 90 employers, so a full
         # pass over ~6,000 busy employers is ~200 boards.  Kept on a modest
         # budget; slug_channel_report.py's `guess` row decides whether it
@@ -2185,7 +3826,7 @@ def build_plan(args, fams):
         # The shared Wayback slug sweep.  It emits <fam>_candidates.csv for
         # rippling/personio AND wayback_ats_slugs.json for ats_fetch.py, so
         # main() gates those chains on it finishing.
-        if "slugs" in fams:
+        if "slugs" in fams and _slug_sweep_due(args):
             discover.append(("slugs", [
                 # BOUNDED since 2026-09-02.  This step had neither tries nor a
                 # hard_timeout, so when Wayback started answering 429 it sat in
@@ -2293,13 +3934,16 @@ def build_plan(args, fams):
             discover.append(("paylocity-disc", [
                 Step("paylocity_discover_boards",
                      ["paylocity_discover_boards.py"],
-                     env={"PAYLOCITY_BUDGET_MIN":
-                          os.environ.get("PAYLOCITY_BUDGET_MIN", "30")},
+                     env={"PAYLOCITY_BUDGET_MIN": PAYLOCITY_BUDGET},
                      tries=2, ok_rc=(0, 1),
                      # NOT T() -- that helper is defined further down
                      # build_plan, inside the refresh section.
                      out=(p("tenants/paylocity.csv"),),
-                     hard_timeout=_ceiling({"PAYLOCITY_BUDGET_MIN": "30"})),
+                     # Same value as the env above: a literal "30" here
+                     # killed the step mid-budget as soon as anyone raised
+                     # PAYLOCITY_BUDGET_MIN past ~60.
+                     hard_timeout=_ceiling(
+                         {"PAYLOCITY_BUDGET_MIN": PAYLOCITY_BUDGET})),
             ]))
         if "dover" in fams:
             discover.append(("dover-disc", [
@@ -2400,6 +4044,21 @@ def build_plan(args, fams):
                      hard_timeout=float(os.environ.get(
                          "CAREERS_BUDGET_RUNALL", "5400")) + 1200),
             ]))
+        # stale_boards: REPORT only (no --apply).  It must run BEFORE
+        # rotate_family (rotation wipes the state it measures, ~8x wrong after)
+        # and AFTER the discover join (it reads tenants/ukg.csv and
+        # dayforce.csv, which those discoverers rewrite non-atomically), so
+        # main() pulls this chain out of the parallel launch and runs it
+        # serially between the join and rotation (~60 s).  Planned only when a
+        # tail family would be rotated: not under --resume (rotation is
+        # skipped, counts would be inflated) or without "tail" in --only.
+        # Per-family lines are in logs/stale_boards.log; discover_full_chain.sh
+        # copies them to the status file.
+        if "tail" in fams and not args.resume:
+            discover.append(("stale-boards", [
+                Step("stale_boards", ["stale_boards.py"], tries=2,
+                     ok_rc=(0, 1), out=(p("stale_boards_queue.json"),),
+                     hard_timeout=_ceiling_s(300, grace_min=5))]))
         if "yc" in fams:
             discover.append(("yc-disc", [
                 # Its stub guard exits after ~5 min of its own retries, so the
@@ -2414,13 +4073,18 @@ def build_plan(args, fams):
                  ["getro_check_live.py", "getro_all_collections.jsonl"],
                  needs=(p("getro_all_collections.jsonl"),),
                  tries=LOCAL_TRIES),
+            # Attempt ceilings sized for 50/page at 600 rpm (2026-12-10: jobs
+            # ~60 min, PDL ~36 min, against table deadlines of 6000 / 2400 s
+            # measured at 1000/page); _row_deadline never goes below them.
             Step("getro_fetch_jobs", ["getro_fetch_jobs.py"],
                  needs=(p("getro_job_boards.csv"),),
-                 out=(p("getro_all_jobs.jsonl"),)),
+                 out=(p("getro_all_jobs.jsonl"),),
+                 hard_timeout=_ceiling_s(90 * 60)),
             # Crashes and resumes per batch, so its 40 tries do real work --
             # the growth of the shared JSONL is what tells the stall rule so.
             Step("getro_fetch_pdl", ["getro_fetch_pdl.py"],
-                 out=(p("getro_all_jobs.jsonl"),)),
+                 out=(p("getro_all_jobs.jsonl"),),
+                 hard_timeout=_ceiling_s(60 * 60)),
             # Before the miner: a fallback to .prev must land before
             # contract_mine_getro reads the file.
             Step("rowcheck_getro", func=_rowcheck_fn("getro"), tries=1),
@@ -2429,7 +4093,7 @@ def build_plan(args, fams):
         ]))
     if "lever" in fams:
         refresh.append(("lever", [
-            Step("lever_fetch_jobs", ["lever_fetch_jobs.py"],
+            Step("lever_fetch_jobs", ["lever_fetch_jobs.py"], env=JD_ENV,
                  needs=(p("lever_job_boards.csv"),),
                  out=(p("lever_all_jobs.jsonl"),), partial_ok=PARTIAL_BOARDS),
             Step("rowcheck_lever", func=_rowcheck_fn("lever"), tries=1),
@@ -2481,14 +4145,26 @@ def build_plan(args, fams):
             Step("personio_fetch_jobs", ["personio_fetch_jobs.py"],
                  needs=(p("personio_candidates.csv"),),
                  out=(p("personio_all_jobs.jsonl"),),
-                 partial_ok=PARTIAL_BOARDS),
+                 partial_ok=PARTIAL_BOARDS,
+                 # The fetcher's own default, stated here so the parent can
+                 # ceiling it (budget + grace); nothing else bounds the drain
+                 # after the budget stops new work.  RUN_ALL_RUN_ID stamps
+                 # its personio_settled.json: the row check judges the boards
+                 # it settled only when the sidecar is this run's.
+                 env={**PERSONIO_ENV, "RUN_ALL_RUN_ID": run_id},
+                 hard_timeout=_ceiling(PERSONIO_ENV)),
             Step("rowcheck_personio", func=_rowcheck_fn("personio"), tries=1),
         ]))
     if "yc" in fams:
         refresh.append(("yc", [
             Step("yc_fetch_jobs", ["yc_fetch_jobs.py"],
                  needs=(p("yc_candidates.csv"),),
-                 out=(p("yc_all_jobs.jsonl"),), partial_ok=PARTIAL_BOARDS),
+                 out=(p("yc_all_jobs.jsonl"),), partial_ok=PARTIAL_BOARDS,
+                 # RUN_ALL_RUN_ID stamps yc_settled.json: the row check
+                 # judges the boards it settled per board only when the
+                 # sidecar is this run's (as personio).
+                 env={**YC_ENV, "RUN_ALL_RUN_ID": run_id},
+                 hard_timeout=_ceiling(YC_ENV)),
             Step("rowcheck_yc", func=_rowcheck_fn("yc"), tries=1),
         ]))
     if "notion" in fams:
@@ -2502,7 +4178,9 @@ def build_plan(args, fams):
         refresh.append(("dover", [
             Step("dover_fetch_jobs", ["dover_fetch_jobs.py"],
                  needs=(p("dover_job_boards.csv"),),
-                 out=(p("dover_all_jobs.jsonl"),), partial_ok=PARTIAL_BOARDS),
+                 out=(p("dover_all_jobs.jsonl"),), partial_ok=PARTIAL_BOARDS,
+                 # RUN_ALL_RUN_ID stamps dover_settled.json (as yc/personio).
+                 env={"RUN_ALL_RUN_ID": run_id}),
             Step("rowcheck_dover", func=_rowcheck_fn("dover"), tries=1),
         ]))
     # Fetch only.  ~8,400 greenhouse boards and ~3,650 ashby boards, both
@@ -2519,14 +4197,14 @@ def build_plan(args, fams):
     if "greenhouse" in fams:
         refresh.append(("greenhouse", [
             Step("greenhouse_fetch_jobs", ["greenhouse_fetch_jobs.py"],
-                 tries=3, out=(p("greenhouse_all_jobs.jsonl"),),
+                 env=JD_ENV, tries=3, out=(p("greenhouse_all_jobs.jsonl"),),
                  partial_ok=PARTIAL_BOARDS),
             Step("rowcheck_greenhouse", func=_rowcheck_fn("greenhouse"),
                  tries=1)]))
     if "ashby" in fams:
         refresh.append(("ashby", [
             Step("ashby_fetch_jobs", ["ashby_fetch_jobs.py"],
-                 tries=3, out=(p("ashby_all_jobs.jsonl"),),
+                 env=JD_ENV, tries=3, out=(p("ashby_all_jobs.jsonl"),),
                  partial_ok=PARTIAL_BOARDS),
             Step("rowcheck_ashby", func=_rowcheck_fn("ashby"), tries=1)]))
     if "portals" in fams:
@@ -2537,8 +4215,21 @@ def build_plan(args, fams):
         # the legacy Contract_Gigs workbooks read stays untouched.
         refresh.append(("boards", [
             Step("boards_fetch", ["boards_fetch.py"],
-                 env={"BOARDS_KEEP_ALL": "1"},
+                 env={"BOARDS_KEEP_ALL": "1",
+                      # The keyed Himalayas route (see HIMALAYAS_KEY_FILE).
+                      "HIMALAYAS_API_KEY_FILE": HIMALAYAS_KEY_FILE,
+                      # 150 -> 60, 2026-11-25: with start-to-start pacing a
+                      # request costs ~1.05 s, not ~1.5, and himalayas was
+                      # ~135 of boards_fetch's 143.5 min.  A full walk now
+                      # spans ~2 runs; the unwalked part is carried, so
+                      # boards_all stays at 100%.
+                      # 60 -> 100, 2026-12-20: the walk paused at 58-60% on
+                      # every other run; 100 finishes it every run, and
+                      # boards_fetch (~105 min) stays far inside the refresh
+                      # long pole (>= 163 min).
+                      "HIMALAYAS_BUDGET_MIN": "100"},
                  pre=truncate(os.path.join(NORM, "boards_all.jsonl")),
+                 out=(os.path.join(NORM, "boards_all.jsonl"),),
                  tries=3),
             # The 2026-08-31 guard: one himalayas 503 cut this file 97,997 ->
             # 23,283 with exit 0.  Now that generation is caught here and the
@@ -2550,10 +4241,14 @@ def build_plan(args, fams):
                  # 25 min is ~4x headroom: the full 127-board run measures
                  # 384s at RPS=6/WORKERS=8.  Boards not reached inside the
                  # budget stay PENDING rather than being recorded empty.
-                 env={"PHENOM_KEEP_ALL": "1", "PHENOM_BUDGET_MIN": "25"},
-                 pre=truncate(os.path.join(NORM, "phenom_all.jsonl")),
-                 tries=3),
-            Step("rowcheck_phenom", func=_rowcheck_fn("phenom"), tries=1),
+                 # RUN_ALL_RUN_ID is how phenom_fetch tells a NEW run (drop
+                 # "done", keep dead) from a supervised retry (resume).  Rows
+                 # are folded board-scoped, so the output is not truncated.
+                 env={"PHENOM_KEEP_ALL": "1", "PHENOM_BUDGET_MIN": "25",
+                      "RUN_ALL_RUN_ID": run_id},
+                 out=(os.path.join(NORM, "phenom_all.jsonl"),),
+                 tries=3,
+                 hard_timeout=_ceiling({"PHENOM_BUDGET_MIN": "25"})),
         ]))
         refresh.append(("bullhorn", [
             Step("bh_ensure_tokens", func=ensure_bh_tokens,
@@ -2608,8 +4303,11 @@ def build_plan(args, fams):
                       # remain undated, which run_all's summary surfaces under
                       # `capped:`.  Raise the budget if that figure stops
                       # falling; set JZ_NO_DETAIL=1 to put it back the old way.
+                      # 8000 -> 16000, 2026-11-10: the undated backlog sat at
+                      # 126,767-129k for ten runs -- 8k/run only kept pace with
+                      # new undated postings, it never drained.
                       "ATS_DETAIL_BUDGET": os.environ.get(
-                          "ATS_DETAIL_BUDGET", "8000"),
+                          "ATS_DETAIL_BUDGET", "16000"),
                       "BH_DETAIL": "1",
                       # Delisting, in the NON-DESTRUCTIVE mode.  Append-only
                       # merging ran at +78-81% per platform per run with
@@ -2677,14 +4375,48 @@ def build_plan(args, fams):
                      env={"WORKABLE_DIR_BUDGET":
                           os.environ.get("WORKABLE_DIR_BUDGET") or "5400"},
                      tries=2, ok_rc=(0, 1),
+                     out=(os.path.join(NORM, "workable_dir.jsonl"),),
                      hard_timeout=float(os.environ.get(
                          "WORKABLE_DIR_BUDGET") or 5400) + 1800),
             ]))
+        # Workable's XML syndication feed (workable_feed_fetch.py), added
+        # 2026-10-23: www.workable.com/boards/workable.xml, ONE request (~45s,
+        # 145 MB gzipped) for 108k employer-dated postings worldwide -- no
+        # rate-limited host involved.  It is a subset (employers choose what
+        # syndicates), so it rides alongside ats-workable, not instead of it.
+        #
+        # It runs FIRST in the ats-workable chain, not in a chain of its own,
+        # because it also writes workable_feed_dirty.json -- the boards whose
+        # employer the feed shows holding postings our rows lack -- and
+        # ats_fetch promotes those via ATS_DIRTY.  In parallel, ats_fetch would
+        # read the previous run's list and re-spend its budget on boards it
+        # refreshed last time.  ok_rc=(0, 1): a failed download or a refused
+        # shrink keeps the previous file and must not cost the board refresh.
+        feed_on = os.environ.get("WORKABLE_FEED") != "0"
+        feed_step = Step("workable_feed_fetch", ["workable_feed_fetch.py"],
+                         env=JD_ENV, tries=2, ok_rc=(0, 1),
+                         out=(os.path.join(NORM, "workable_feed.jsonl"),),
+                         hard_timeout=1800)
+        if feed_on and os.environ.get("ATS_WORKABLE") == "0":
+            refresh.append(("workable-feed", [feed_step]))
         if os.environ.get("ATS_WORKABLE") != "0":
-          refresh.append(("ats-workable", [
+          refresh.append(("ats-workable", ([feed_step] if feed_on else []) + [
             Step("ats_fetch_workable", ["ats_fetch.py"],
                  env={"ATS_KEEP_ALL": "1", "ATS_PLATFORMS": "workable",
                       "ATS_RPS": "workable:2", "ATS_CONC": "workable:4",
+                      # Refresh tiering on this chain's OWN cycles.  Since
+                      # 2026-10-23 workable is no longer exempt from tier
+                      # expiry (ats_ledger.FIRST_CRAWL); at the default 1-in-3
+                      # / 1-in-10 it would queue 3,688 boards a day against
+                      # the ~830 a 30-minute budget reaches.  At 6 / 60:
+                      # 826 hot + 607 warm + 276 cold = 1,709, hot first.
+                      # Only this process reads these, so the seven-platform
+                      # chain keeps 3 / 10.  Re-run `ats_ledger.py --plan`
+                      # with these env vars before changing them.
+                      "ATS_WARM_CYCLE": "6", "ATS_COLD_CYCLE": "60",
+                      # Boards the feed step just flagged as stale go to the
+                      # head of the hot tier, biggest gap first.
+                      "ATS_DIRTY": "workable_feed_dirty.json",
                       # Its OWN state file.  Both chains run in parallel and
                       # each saves the whole dict at exit, so sharing one file
                       # meant the later finisher erased the other's completion
@@ -2712,7 +4444,16 @@ def build_plan(args, fams):
                       # rate-limit backoffs last run), so throughput does not
                       # scale linearly with the budget.  Check boards/min at
                       # 60 before considering 120.
-                      "ATS_BUDGET_MIN": "30",
+                      # 30 -> 60, 2026-11-25: the 30-min budget was the
+                      # limit (905 of 2,092 boards pending on 11-24); this
+                      # chain is off the critical path.
+                      # 60 -> 150, 2026-12-20: 60 cut 5 of 5 runs at 939-2,091
+                      # of 1,968-2,289 boards (12-18: 939 of 1,128 hot).  The
+                      # chain (feed ~1.4 min + 150 + drain) ends ~155 min in,
+                      # below the refresh long pole (workday 163-213, getro ->
+                      # ats 177-190 since 12-10).  Same shared-host caveat as
+                      # above: boards/min may not scale -- read the backoffs.
+                      "ATS_BUDGET_MIN": "150",
                       "ATS_DELIST": "all",
                       "ATS_DELIST_MODE": "flag"},
                  # Parent-enforced ceiling.  ATS_BUDGET_MIN stops this step
@@ -2720,7 +4461,7 @@ def build_plan(args, fams):
                  # already in flight, and workable's drain is precisely what
                  # cost 5,867s against a 90-minute budget on 2026-08-26.
                  needs=(p("getro_ats_slugs.json"),), tries=2,
-                 hard_timeout=_ceiling({"ATS_BUDGET_MIN": "30"})),
+                 hard_timeout=_ceiling({"ATS_BUDGET_MIN": "150"})),
         ]))
 
     # ---- the corpus-mined tail ------------------------------------------
@@ -2729,10 +4470,64 @@ def build_plan(args, fams):
     # zohorecruit chain; every tail chain needs its output, so it is hoisted
     # into a serial prelude and the tail chains wait on it.
     if ({"tail", "zohorecruit"} & set(fams)):
+        # Snapshot the miner's own tenants/ lists first and put them back
+        # if it fails (spec 2026-11-25 B11; only
+        # ats_mine_tenants.output_files -- other channels' lists, e.g.
+        # phenom-disc's tenants/phenom.csv, are never reverted): a miner
+        # that dies after rewriting some of its lists hands every tenant
+        # fetcher a mixed set -- each file
+        # whole (it writes tmp + os.replace) but from two different runs,
+        # some emptied by a crash before their rows were written.  The
+        # chain is fail-soft (plan_rows) so the restore runs exactly when
+        # the miner did not succeed, and the tenant waiters wait on the
+        # restore, not on the miner.
         refresh.append(("prelude", [
+            Step("tenants_snapshot", func=_tenants_snapshot, tries=1),
             Step("ats_mine_tenants", ["ats_mine_tenants.py"],
                  needs=(p("all_jobs_master.csv"),), tries=LOCAL_TRIES),
+            Step("tenants_restore", func=_tenants_restore, tries=1),
         ]))
+        if args.discover:
+            # Plan 4 standing discovery, R13.  A SEPARATE refresh chain, not
+            # prelude steps: the prelude gates every tenant fetcher, and
+            # 40+20 minutes of serial discovery there would sit on the workday
+            # critical path.  Waits on BOTH tenants_ready (ats_mine_tenants has
+            # exited, so secondary_sites cannot overlap the miner's non-atomic
+            # tenants/*.csv rewrite; the chain is sequential after that) and
+            # phenom-disc (it rewrites phenom_candidates.csv which
+            # discover_standing's sinks also touch).  Weight 0 (absent from
+            # WEIGHT); failures move to _discovery_failed after the join.
+            #   1. weekly aliases first: discover_standing ranks with
+            #      canon_key, which follows company_aliases.json (atomic).
+            #   2. discover_standing: also writes direct_employer_keys.txt for
+            #      nlx (nlx runs concurrently, so it reads last night's file).
+            #   3. secondary_sites.
+            # stale_boards is NOT here: it must run before rotation (see the
+            # "stale-boards" discover chain).
+            _standing = []
+            if _file_age_days(p("company_aliases.json")) >= ALIAS_REBUILD_DAYS:
+                _standing.append(
+                    Step("company_alias_build",
+                         ["company_alias_build.py", "--master",
+                          "all_jobs_master.csv", "--out",
+                          "company_aliases.json"],
+                         needs=(p("all_jobs_master.csv"),),
+                         tries=2, ok_rc=(0, 1),
+                         out=(p("company_aliases.json"),),
+                         hard_timeout=_ceiling_s(1800)))
+            _ds_env = {"DISCOVER_BUDGET_MIN": "40"}
+            _ss_env = {"SECONDARY_BUDGET_MIN": "20"}
+            _standing += [
+                Step("discover_standing", ["discover_standing.py"],
+                     env=_ds_env, tries=2, ok_rc=(0, 1),
+                     out=(p("discover_standing_last.json"),),
+                     hard_timeout=_ceiling(_ds_env)),
+                Step("secondary_sites", ["secondary_sites.py"],
+                     env=_ss_env, tries=2, ok_rc=(0, 1),
+                     out=(p("secondary_sites_state.json"),),
+                     hard_timeout=_ceiling(_ss_env)),
+            ]
+            refresh.append(("standing", _standing))
 
     def T(fam):
         return os.path.join(BASE, "tenants", fam + ".csv")
@@ -2809,10 +4604,21 @@ def build_plan(args, fams):
                 # workday_fetch's 134-min shadow at 140.
                 ("manatal", "manatal_fetch.py",
                  {"MANATAL_KEEP_ALL": "1",
-                  "MANATAL_BUDGET_MIN": "140"}, "manatal"),
+                  # 140 -> 100, 2026-11-25: the queue is oldest-first off a
+                  # durable tenant ledger now, so a capped run no longer
+                  # strands the same ~15% of boards.
+                  # 100 -> 160, 2026-12-20: 100 reached 370-653 of ~3,955
+                  # tenants a run (a 6-10 run rotation); 160 ends ~161 min
+                  # in, below the refresh long pole (workday >= 163,
+                  # getro -> ats 177-190 since 12-10).
+                  "MANATAL_BUDGET_MIN": "160"}, "manatal"),
+                # 60 -> 75, 2026-11-10: the budget ran out ~29 boards short of
+                # the ranked list every run, so the shuffled tail (1,005 pairs,
+                # 273 of them live with 2,684 jobs at first pass) was never
+                # reached.  +~2,900 requests, still inside workday's shadow.
                 ("dayforce", "dayforce_fetch.py",
                  {"DAYFORCE_KEEP_ALL": "1",
-                  "DAYFORCE_BUDGET_MIN": "60"}, "dayforce"),
+                  "DAYFORCE_BUDGET_MIN": "75"}, "dayforce"),
                 ("neogov", "neogov_fetch.py",
                  {"NEOGOV_KEEP_ALL": "1",
                   "NEOGOV_BUDGET_MIN": "60"}, "neogov"),
@@ -2859,12 +4665,24 @@ def build_plan(args, fams):
             # 115 boards found, 110 (95.7%) are employers that appear ZERO
             # times in the master, and every row carries a real employer
             # PublishedDate -- against a corpus average near 19%.
+            # hard_timeout: ATSTAIL_BUDGET_MIN is "0" (unlimited), so _ceiling(env)
+            # would be None and nothing bounded the step.  Measured 2026-09-15 ..
+            # 11-18: 2,068-2,506 s a night; 90 min + the standard grace leaves
+            # room for the five Plan 3 families.  A kill loses nothing: rows are
+            # appended as they arrive and tenants not marked done stay pending.
+            # join dropped 2026-12-20: every tenant has failed "no
+            # __NEXT_DATA__ on page 1" since join.com changed its page format
+            # (73-144 TOLERATED failures a night, coverage 1.4%) for 5 main
+            # rows ever, all EU startups.  Its rows age out of atstail.jsonl.
             Step("atstail_fetch_rest", ["atstail_fetch.py"],
                  env={"ATSTAIL_ONLY":
-                      "pinpoint,keka,join,taleo,wttj,paylocity",
+                      "pinpoint,keka,taleo,wttj,paylocity,"
+                      "clearcompany,isolvedhire,healthcaresource,"
+                      "adpmyjobs,peopleclick",
                       "ATSTAIL_BUDGET_MIN": "0"},
                  soft_needs=(T("pinpoint"),), tries=3, ok_rc=(0, 1),
-                 out=(os.path.join(NORM, "atstail.jsonl"),))]))
+                 out=(os.path.join(NORM, "atstail.jsonl"),),
+                 hard_timeout=_ceiling_s(90 * 60))]))
 
     if "remote" in fams:
         # Budgets are MANDATORY and the two conventions collide:
@@ -2881,25 +4699,42 @@ def build_plan(args, fams):
         # Set here rather than left to the module default so the plan line
         # shows the cadence the run is actually asking for.
         refresh.append(("themuse", [
+            # ok_rc=(0, 1) since 2026-11-10: exit 1 now means "walled by a
+            # Cloudflare challenge" or "0 rows because every query failed",
+            # and retrying either is the 90-minute no-op this replaced.  It
+            # still surfaces: ZERO and SILENT both name it in the status file.
             Step("themuse_fetch", ["themuse_fetch.py"],
                  env={"THEMUSE_BUDGET": "5400",
-                      "THEMUSE_TTL_DAYS": "2"}, tries=3)]))
+                      "THEMUSE_TTL_DAYS": "2"}, tries=3, ok_rc=(0, 1),
+                 out=(os.path.join(NORM, "themuse.jsonl"),),
+                 hard_timeout=_ceiling_s(5400))]))
         refresh.append(("careerjet", [
             Step("careerjet_fetch", ["careerjet_fetch.py"],
                  env={"CJ_DEADLINE": "3600",
-                      "CJ_TTL_DAYS": "1"}, tries=3)]))
+                      "CJ_TTL_DAYS": "1"}, tries=3,
+                 out=(os.path.join(NORM, "careerjet.jsonl"),),
+                 hard_timeout=_ceiling_s(3600))]))
         refresh.append(("jobgether", [
             # hard_timeout added 2026-09-04.  This step declared a 90-minute
             # budget and had NO parent ceiling, so JG_MAX_MIN was honour-system
             # only -- the same shape that let manatal sit 2h47m past a 60-min
             # budget.  _ceiling() gives the child its own budget plus the
             # standard grace before the parent takes it out.
+            # 2026-09-30: and it still had none.  _ceiling() only matches keys
+            # ending in _BUDGET_MIN, so _ceiling({"JG_MAX_MIN": "90"}) was
+            # None for four weeks.  _ceiling_s() does not look at the name.
+            # ok_rc=(0, 1) since 2026-12-18: exit 1 means "walled by a
+            # Cloudflare challenge" (the 12-14 onward wall), and a retry would
+            # just hit it again.  ZERO/SILENT/STALE-GEN still name it.
             Step("jobgether_fetch", ["jobgether_fetch.py"],
-                 env={"JG_MAX_MIN": "90"}, tries=3,
-                 hard_timeout=_ceiling({"JG_MAX_MIN": "90"}))]))
+                 env={"JG_MAX_MIN": "90"}, tries=3, ok_rc=(0, 1),
+                 out=(os.path.join(NORM, "jobgether.jsonl"),),
+                 hard_timeout=_ceiling_s(90 * 60))]))
         refresh.append(("remoteleaf", [
             Step("remoteleaf_fetch", ["remoteleaf_fetch.py"],
-                 env={"RL_MAX_SECONDS": "1800"}, tries=3)]))
+                 env={"RL_MAX_SECONDS": "1800"}, tries=3,
+                 out=(os.path.join(NORM, "remoteleaf.jsonl"),),
+                 hard_timeout=_ceiling_s(1800))]))
         # ok_rc + low tries: it exits `1 if failed` whenever ANY of its nine
         # sources fails, which is the steady state (cryptojobslist 403,
         # vuejobs 404).  At tries=40 that was 40 full re-crawls of the healthy
@@ -2907,13 +4742,51 @@ def build_plan(args, fams):
         # simply "seven of nine worked".
         refresh.append(("nicheboards", [
             Step("nicheboards_fetch", ["nicheboards_fetch.py"],
-                 tries=2, ok_rc=(0, 1))]))
+                 tries=2, ok_rc=(0, 1),
+                 out=(os.path.join(NORM, "nicheboards.jsonl"),))]))
+        # Dice + Robert Half, AI-query-scoped (2026-09-30, from the web
+        # sweep: 26 of its 69 off-pipe finals).  Rewrites staffing.jsonl as a
+        # 45-day rolling merge, and a failed source keeps its old rows, so a
+        # tolerated exit 1 loses nothing.  ~3 min.
+        refresh.append(("staffing", [
+            Step("staffing_fetch", ["staffing_fetch.py"],
+                 tries=2, ok_rc=(0, 1),
+                 out=(os.path.join(NORM, "staffing.jsonl"),))]))
+        # Plan 3 pipes.  Each merges its OWN keep window through
+        # cc.keep_window_merge, so none takes a truncate pre hook (a truncate
+        # would zero the kept rows on a budget stop).  Exit 1 = give-up or a
+        # partial failure with the rows banked, hence ok_rc=(0, 1) and tries=2.
+        # ukgready is OUT_OF_SCOPE (robots.txt) and is never scheduled.
+        for tag, script, env, fname in (
+                ("nlx", "nlx_fetch.py", {"NLX_BUDGET_MIN": "45"},
+                 "nlx.jsonl"),
+                ("builtin", "builtin_fetch.py", {"BUILTIN_BUDGET_MIN": "40"},
+                 "builtin.jsonl"),
+                ("bigtech", "bigtech_fetch.py", {"BIGTECH_BUDGET_MIN": "30"},
+                 "bigtech.jsonl"),
+                ("startupboards", "startupboards_fetch.py",
+                 {"WELLFOUND_BUDGET_MIN": "15"}, "startupboards.jsonl"),
+                ("sitemap_jobs", "sitemap_jobs_fetch.py",
+                 {"SITEMAP_JOBS_BUDGET_MIN": "30"}, "sitemap_jobs.jsonl")):
+            # nlx skips employers the corpus already carries from their own
+            # board (discover_standing writes the file in the prelude).
+            # The flag stays explicit to document the contract; nlx_fetch
+            # ignores a missing file ("used when it exists").
+            _extra = (["--skip-employers", "direct_employer_keys.txt"]
+                      if tag == "nlx" else [])
+            refresh.append((tag, [
+                Step(tag + "_fetch", [script] + _extra, env=env, tries=2,
+                     ok_rc=(0, 1),
+                     out=(os.path.join(NORM, fname),),
+                     hard_timeout=_ceiling(env))]))
         # Listing-only by default.  The phase-2 apply-url resolver managed
         # 1,200 of 17,798 urls in 1,695s against constant 429s -- it cannot
         # finish, and it spends the single-IP budget every night.
         refresh.append(("web3career", [
             Step("web3career_fetch", ["web3career_fetch.py"],
-                 env={"W3_RESOLVE": "0", "W3_MAX_SECONDS": "900"}, tries=2)]))
+                 env={"W3_RESOLVE": "0", "W3_MAX_SECONDS": "900"}, tries=2,
+                 out=(os.path.join(NORM, "web3career.jsonl"),),
+                 hard_timeout=_ceiling_s(900))]))
         # usajobs lives HERE, not in "keyed", because it has a keyless path
         # (usajobs_fetch.py:658) and US federal postings are squarely in
         # scope.  It sat in a DEFAULT_OFF family with no handler, which is
@@ -2922,7 +4795,8 @@ def build_plan(args, fams):
         # and it must NOT be truncated.
         refresh.append(("usajobs", [
             Step("usajobs_fetch", ["usajobs_fetch.py"],
-                 env={"USAJOBS_DAYS": "90"}, tries=3, ok_rc=(0, 1))]))
+                 env={"USAJOBS_DAYS": "90"}, tries=3, ok_rc=(0, 1),
+                 out=(os.path.join(NORM, "usajobs.jsonl"),))]))
         # smallremote was a pure orphan -- in no family at all, referenced by
         # no .py and no .sh.  It writes through cc.Writer, which opens "a", so
         # something has to stop a re-run appending a second copy of the board.
@@ -2935,7 +4809,8 @@ def build_plan(args, fams):
         # re-fetching, so truncating here would just restore the bug.
         refresh.append(("smallremote", [
             Step("smallremote_fetch", ["smallremote_fetch.py"],
-                 tries=3, ok_rc=(0, 1))]))
+                 tries=3, ok_rc=(0, 1),
+                 out=(os.path.join(NORM, "smallremote.jsonl"),))]))
 
     # ---- keyed ----------------------------------------------------------
     # Declared in FAMILIES and DEFAULT_OFF since the beginning and NEVER given
@@ -2955,8 +4830,28 @@ def build_plan(args, fams):
 
     # ---- wttj -----------------------------------------------------------
     # The whole Welcome to the Jungle corpus, both public Algolia indices, in
-    # one step.  --truncate because cc.Writer appends: without it every run
-    # lays down a second complete copy of 88k rows.
+    # one step.  cc.Writer appends, so something must start each attempt on
+    # an empty file or every attempt lays down another complete copy of 88k
+    # rows.  Since 2026-11-25 (spec B5) that is rotation (rotate_jsonls) for
+    # the night and pre=truncate for each relaunch -- the boards_all
+    # pattern -- instead of the script's own --truncate: a truncate the
+    # supervisor makes is one it can SEE, so a relaunch that wipes attempt
+    # 1's rows also clears what run_step counted as banked (12j), and the
+    # generation is row-checked against the .prev (rowcheck_wttj).
+    #
+    # ok_rc=(0, 1) is gone too.  wttj_fetch exits 1 on a short corpus, and
+    # (0, 1) also passed a traceback as "tolerated".  partial_ok matches its
+    # own two short-corpus lines instead (wttj_fetch.main: "! stopped on
+    # WTTJ_BUDGET_MIN -- corpus is PARTIAL", "! coverage below 99.5% ..."):
+    # accepted as PARTIAL.  tries=1 (fix round 1): a relaunch walks the
+    # whole index again from an empty file (pre=truncate), so a budget stop
+    # retried was the same 30 minutes spent to replace attempt 1's rows
+    # with another short set -- attempt 1 ships as PARTIAL instead, and a
+    # crash fails the step (the row check then keeps the .prev).  pre stays
+    # for --resume, which does not rotate.  WTTJ_BUDGET_MIN is now
+    # IN the env -- it was only ever used to compute the ceiling, so
+    # wttj_fetch.py:143 read 0 (unlimited) and the 30-min budget was a
+    # ceiling kill, never a clean stop.
     #
     # This SUPERSEDES intlmisc_fetch.do_wttj (same index, 15 of 42 fields,
     # serial, and parked in DEFAULT_OFF `intl` where it refreshed only when
@@ -2970,10 +4865,15 @@ def build_plan(args, fams):
     # dropping the leg strands them: there is no ATSTAIL_REFRESH here (see the
     # note on atstail-rest), so they would never be re-fetched or delisted.
     if "wttj" in fams:
+        _wttj_env = {"WTTJ_BUDGET_MIN":
+                     os.environ.get("WTTJ_BUDGET_MIN") or "30"}
+        _wttj_out = os.path.join(NORM, "wttj.jsonl")
         refresh.append(("wttj", [
-            Step("wttj_fetch", ["wttj_fetch.py", "--truncate"],
-                 tries=3, ok_rc=(0, 1),
-                 hard_timeout=_ceiling({"WTTJ_BUDGET_MIN": "30"}))]))
+            Step("wttj_fetch", ["wttj_fetch.py"], env=_wttj_env,
+                 pre=truncate(_wttj_out), tries=1, out=(_wttj_out,),
+                 partial_ok=WTTJ_PARTIAL,
+                 hard_timeout=_ceiling(_wttj_env)),
+            Step("rowcheck_wttj", func=_rowcheck_fn("wttj"), tries=1)]))
 
     # ---- intl -----------------------------------------------------------
     # Also declared-but-unhandled.  Out of the US scope, so it stays in
@@ -2982,8 +4882,8 @@ def build_plan(args, fams):
         # arbeitsagentur and intlmisc keep NO cursor and write through
         # cc.Writer ("a"), so each run appends a COMPLETE second copy.  That
         # is the documented reason this family was left unwired; truncating
-        # first is the fix, and it is the same pre= the boards/phenom
-        # appenders already use.
+        # first is the fix, and it is the same pre= the boards appender
+        # uses (phenom no longer truncates: it folds board-scoped).
         refresh.append(("arbeitsagentur", [
             Step("arbeitsagentur_fetch", ["arbeitsagentur_fetch.py"],
                  pre=truncate(os.path.join(NORM, "arbeitsagentur.jsonl")),
@@ -3001,7 +4901,15 @@ def build_plan(args, fams):
                  tries=3, ok_rc=(0, 1))]))
 
     tail = []
-    if fams and not args.build_only:
+    # --build-only too since 2026-11-25 (spec B6).  It rewrites
+    # contract_norm/getro.jsonl + lever.jsonl from the mined
+    # contract_from_*.jsonl, so a build-only re-entry that skipped it built
+    # those two from whatever an earlier, possibly half-finished, pass left
+    # -- the one transform the "rebuild everything from what is on disk"
+    # mode did not redo.  It is local and idempotent like every other tail
+    # step, and the fetch-ok ledger already says "frozen" (last_ok kept) for
+    # the two files when no producer ran, so its restamp is clamped.
+    if fams or args.build_only:
         tail.append(Step(
             "normalize_mined", ["normalize_mined.py"],
             needs=(p("contract_from_getro.jsonl"),
@@ -3050,7 +4958,8 @@ def build_plan(args, fams):
                        marks_built=True)]
             for tag, (name, needs) in sheets.items() if tag in refreshed}
     tail += [Step(name, [name + ".py"], needs=needs, tries=LOCAL_TRIES,
-                  skip_if=(lambda n=name: n in _built))
+                  skip_if=_plan_tag(lambda n=name: n in _built,
+                                    "built:" + name))
              for name, needs in sheets.values()]
     tail += [
         # Before the heaviest step: if the disk is already under
@@ -3090,8 +4999,840 @@ def build_plan(args, fams):
     return discover, refresh, tail, post
 
 
+# ---------------------------------------------------------------- the table
+# build_plan() above still defines every Step -- argv, env, tries, timeouts,
+# needs, out=.  What main() used to do by hand -- threading.Events, gated()
+# and the Gate, one thread per chain, the barrier / join / serial sequence --
+# is now a declarative table of jb_dag Rows: validated before anything is
+# written (a refused table falls back to the legacy file) and executed by
+# jb_dag.run().  run_all_legacy.py is the pre-table file byte for byte
+# (RUN_ALL_ENGINE=legacy runs it); `python3 tools/plan_selftest.py` proves
+# the two plan the same thing over the 27 points of tools/plan_matrix.json.
+#
+# gated()/Gate/run_chain above are no longer called -- not by main(), and
+# since 2026-11-25 not by any test either: run_all_selftest.py section 9 and
+# standing_discovery_selftest.py fw4 assert on this table and jb_dag's pool,
+# and run_all_dag_selftest.py runs the whole night on stubs under both
+# engines.  They stay only as the record of what the table encodes.
+
+LEGACY_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "run_all_legacy.py")
+RUN = "run_all"          # the chain the internal (main-thread) rows belong to
+# The chains legacy main() parked on tenants_ready (they read the prelude's
+# tenants/*.csv); every one but workday also waited on wd_admitted, i.e.
+# queued behind workday's egress ADMISSION -- not behind its run.
+TENANT_WAITERS = frozenset({"workday", "oracle", "icims", "adp", "paycom",
+                            "eightfold", "jobvite", "gem", "comeet",
+                            "atstail-rest", "zohorecruit", "cornerstone"})
+WORKDAY_PRIORITY = 1     # egress priority: admitted before the 11 waiters
+ZOHO_ROW = "zohorecruit/zoho_fetch"
+# [discover, probe] chains whose probe must not be stranded by a failed
+# discover step (see the note on `soft` in run_all_legacy.py main()).
+SOFT_DISC = frozenset({"lever-disc", "gh-disc"})
+# Discovery chains that run PAST the barrier: started with the rest, joined
+# only after the build tail (@bg_join).  Why each is safe there is the long
+# note at `background = ...` in run_all_legacy.py main().
+BACKGROUND_DISC = frozenset({"slugs", "alt-disc", "vendor-dir", "slug-guess"})
+# Deferred discovery chain -> the refresh chain that consumes it.  phenom-disc
+# is the barrier's slowest chain and only phenom_fetch (and standing, which
+# shares phenom_candidates.csv) reads what it writes.
+DEFERRED_DISC = {"phenom-disc": "phenom"}
+
+# ---- whole-step deadlines (spec 2026-11-25 B1) ------------------------------
+# Seconds per "<chain>/<name>" subprocess row, computed by tools/deadlines.py
+# from logs/run_all_history.jsonl:
+#     roundup5min(max(1.5 x max, 2 x median, budget + grace,
+#                     attempt_timeout, 900))
+# (max(3600, attempt_timeout, budget + grace) for a row with no history).  Re-run the tool and commit the table
+# when the history has moved.  RUN_ALL_DEADLINES names another table (a test
+# seam; read at plan time).
+DEADLINES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "run_all_deadlines.json")
+
+
+def _deadline_table():
+    """{row id: seconds}.  An unreadable, malformed or empty table REFUSES
+    the plan (PlanError -> ENGINE FALLBACK before the guard): defaulting
+    every row to 3600 s would kill boards/yc/workday mid-pass on a night
+    nobody chose.  So does one that lacks any planned argv row
+    (_deadline_gaps, from plan_rows)."""
+    path = os.environ.get("RUN_ALL_DEADLINES") or DEADLINES_FILE
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError) as e:
+        raise jb_dag.PlanError([f"deadline table {path} unreadable: "
+                                f"{type(e).__name__}: {e}"])
+    bad = ([] if isinstance(raw, dict) else ["not a JSON object"]) + [
+        f"{k}={v!r}" for k, v in (raw.items() if isinstance(raw, dict)
+                                   else ())
+        if not (isinstance(v, (int, float)) and not isinstance(v, bool)
+                and v > 0)]
+    if bad:
+        raise jb_dag.PlanError([f"deadline table {path} malformed: "
+                                + ", ".join(bad[:5])])
+    if not raw:
+        raise jb_dag.PlanError([f"deadline table {path} is empty ({{}}): "
+                                "re-run tools/deadlines.py"])
+    return raw
+
+
+def _deadline_gaps(rows, table, path=None):
+    """REFUSE (PlanError -> ENGINE FALLBACK) a plan with ANY argv row the
+    table lacks (final review 2026-11-25).  The provisional 3600 s default
+    this replaced would kill a long row (boards, yc, workday) mid-pass on a
+    night nobody chose it; a new row means re-running tools/deadlines.py and
+    committing the table."""
+    missing = sorted(r.id for r in rows
+                     if r.argv is not None and r.id not in table)
+    if missing:
+        path = path or os.environ.get("RUN_ALL_DEADLINES") or DEADLINES_FILE
+        raise jb_dag.PlanError([
+            f"deadline table {path} lacks {len(missing)} planned row(s): "
+            + ", ".join(missing[:8]) + (" ..." if len(missing) > 8 else "")
+            + " -- re-run tools/deadlines.py and commit the table"])
+
+
+def _row_deadline(row, table):
+    """The table's value (plan_rows has refused a table that lacks the row:
+    _deadline_gaps), never below the row's own budget + grace (_ceiling of
+    its env) nor its
+    per-attempt ceiling (attempt_timeout, the legacy hard_timeout), each
+    rounded up to 5 min: a whole-step deadline shorter than one attempt may
+    run would silently replace a ceiling set by hand (ruling 2026-11-25), and
+    a budget raised through the env tonight raises the deadline with it."""
+    d = table[row.id]
+    for floor in (_ceiling(row.env), row.attempt_timeout):
+        if floor:
+            d = max(d, math.ceil(float(floor) / 300.0 - 1e-9) * 300)
+    return int(d)
+
+
+_dag = {}            # runtime context the internal rows read (main fills it)
+_aborted = set()     # chains an exception aborted (legacy run_chain: their
+                     # remaining steps never ran, fail-soft or not)
+
+
+def _b(name):
+    return f"{RUN}/@{name}"
+
+
+class StepRow(jb_dag.Row):
+    """A jb_dag Row that stands for one legacy Step.  The Row fields ARE the
+    Step (argv/env/first_env/tries/attempt_timeout=hard_timeout/deadline/
+    ok_rc/partial_ok/inputs=needs/soft_inputs=soft_needs/out/progress/pre/
+    func/skip_if/marks_built/cleanup); to_step() rebuilds it for run_step()."""
+
+    def to_step(self):
+        return Step(self.name, argv=self.argv, env=self.env,
+                    needs=self.inputs, pre=self.pre, func=self.func,
+                    tries=self.tries, soft_needs=self.soft_inputs,
+                    ok_rc=self.ok_rc, hard_timeout=self.attempt_timeout,
+                    out=self.out, progress=self.progress,
+                    partial_ok=self.partial_ok, first_env=self.first_env,
+                    skip_if=self.skip_if, marks_built=self.marks_built,
+                    cleanup=self.cleanup, deadline=self.deadline)
+
+
+def _step_row(st, chain, cls, *, after=(), needs=(), fatal=True,
+              resources=None, priority=0, background=False):
+    return StepRow(
+        chain=chain, name=st.name, cls=cls, fatal=fatal,
+        argv=None if st.argv is None else list(st.argv), func=st.func,
+        env=dict(st.env), first_env=dict(st.first_env),
+        after=tuple(after), needs=tuple(needs),
+        resources=dict(resources or {}), priority=priority, tries=st.tries,
+        attempt_timeout=st.hard_timeout, deadline=st.deadline,
+        ok_rc=tuple(st.ok_rc), partial_ok=st.partial_ok,
+        inputs=tuple(st.needs),
+        soft_inputs=tuple(st.soft_needs), out=tuple(st.out),
+        progress=tuple(st.progress), pre=st.pre, skip_if=st.skip_if,
+        marks_built=st.marks_built, cleanup=tuple(st.cleanup),
+        background=background)
+
+
+def _chain_rows(tag, steps, cls, *, fail_soft, first_after=(),
+                first_needs=(), resources=None, priority=0, **kw):
+    """One legacy run_chain as rows.  Fail-fast: each row NEEDS the one
+    before (a failure dep-skips the rest, as `break` did); fail-soft: AFTER
+    (every step runs).  The chain's own entry deps and its egress
+    participation sit on its FIRST row (jb_dag allows egress only on
+    single-row chains, which every metered chain is)."""
+    rows = []
+    for st in steps:
+        if not rows:
+            dep = dict(after=first_after, needs=first_needs,
+                       resources=resources, priority=priority)
+        elif fail_soft:
+            dep = dict(after=(rows[-1].id,))
+        else:
+            dep = dict(needs=(rows[-1].id,))
+        rows.append(_step_row(st, tag, cls, **dep, **kw))
+    return rows
+
+
+def _internal(name, after, fn, phases=()):
+    """A main-thread row.  abort_on_error: legacy main() did not survive an
+    exception in its serial code, so nothing new may start after one."""
+    fn._plan_tag = "internal:@" + name
+    fn._phases = tuple(phases)      # what it sets, in order (--dump-plan)
+    return StepRow(chain=RUN, name="@" + name, cls="internal", func=fn,
+                   after=tuple(after), tries=1, record=False,
+                   abort_on_error=True, phase=phases[-1] if phases else None)
+
+
+def plan_rows(args, fams):
+    """The whole run as a jb_dag table: build_plan()'s Steps, wired exactly
+    the way legacy main() wired them (spec 2026-11-25 s5.B):
+
+      * fail-fast chain -> each row `needs` the previous; fail-soft chains
+        (lever-disc, gh-disc, standing, build) -> `after`;
+      * getro_done -> the ats chain `after` getro's last row;
+        tenants_ready -> the 12 tenant waiters + standing `after`
+        prelude/ats_mine_tenants; wd_admitted -> workday egress priority 1,
+        the other 11 egress participants (weight 0 included) at priority 0,
+        so they queue behind its ADMISSION;
+      * slugs_done -> workday-disc / rippling-disc `after` the sweep, only
+        under CDX_ENABLE=1; deferred phenom-disc -> background, its
+        consumers (phenom, standing) `after` it; DISC_JOIN_ALL=1 puts every
+        discovery chain back on the barrier;
+      * the discovery join -> @disc_barrier (background chains have NO edge
+        to it; @bg_join is after them); stale-boards between the barrier and
+        @rotate; post_steps -> "<tag>-sheet" rows that `need` the chain's
+        last row; the build tail keeps the tag "build";
+      * main()'s serial code -> internal rows @disc_barrier, @rotate,
+        @refresh_end, @report, @bg_join, @summary, @done;
+      * every subprocess row -> a whole-step `deadline` (seconds) from
+        run_all_deadlines.json (_row_deadline; B1); a legacy hard_timeout
+        stays the row's per-attempt `attempt_timeout`.
+
+    Every inclusion decision (--only/--skip/DEFAULT_OFF/--build-only/
+    --resume/env flags) stays build_plan's.  An unplanned producer simply
+    contributes no edge -- legacy pre-set its Event.  zoho_fetch and
+    atstail_fetch_rest share atstail.jsonl + its state: their writes are
+    declared, and atstail_fetch_rest runs `after` zoho_fetch (B3; legacy
+    left them unordered under a waiver)."""
+    discover, refresh, tail, post = build_plan(args, fams)
+    cdx = os.environ.get("CDX_ENABLE") == "1"
+    background = set(BACKGROUND_DISC)
+    if cdx:
+        # A real crawl moves rippling-disc's input, and its waiters sit in
+        # the foreground: keep the sweep on the barrier whenever it crawls.
+        background.discard("slugs")
+    deferred_on = os.environ.get("DISC_JOIN_ALL") != "1"
+    if not deferred_on:
+        background = set()          # escape hatch: the old full barrier
+    bg = background | (set(DEFERRED_DISC) if deferred_on else set())
+    waiters = {"workday-disc", "rippling-disc"} if cdx else set()
+    last = {t: f"{t}/{st[-1].name}" for t, st in discover + refresh if st}
+
+    def after_last(*tags):
+        return tuple(last[t] for t in tags if t in last)
+
+    rows = []
+    fg_last, bg_last, bg_chains = [], [], []
+    stale = None
+    for tag, steps in discover:
+        if not steps:
+            continue
+        if tag == "stale-boards":
+            stale = steps           # serial, after the join (see build_plan)
+            continue
+        cr = _chain_rows(tag, steps, "discovery",
+                         fail_soft=tag in SOFT_DISC,
+                         first_after=(after_last("slugs") if tag in waiters
+                                      else ()),
+                         fatal=False, background=tag in bg)
+        if tag in waiters:
+            cr[0].launch_note = ("slugs", f"[{tag}] slug sweep failed — "
+                                          f"running against the existing "
+                                          f"candidate list")
+        rows += cr
+        if tag in bg:
+            bg_last.append(cr[-1].id)
+            bg_chains.append(tag)
+        else:
+            fg_last.append(cr[-1].id)
+    rotates = list(fams) if fams and not args.resume else []
+
+    # ---- the main thread's serial code, as internal rows
+    def disc_barrier():
+        if not discover:
+            return
+        _bg_tags.update(bg)
+        if bg_chains:
+            say(f"[disc] {len(bg_chains)} chain(s) still running past the "
+                f"barrier ({', '.join(sorted(bg))}); only their consumers "
+                f"wait for them — joined after the build tail")
+        # Under _failed_lock: a background chain can fail concurrently, and
+        # a failure landing between the update and the clear would be lost.
+        with _failed_lock:
+            if _failed:
+                say(f"discovery failures: {_failed} — continuing with the "
+                    f"existing board lists")
+                # Discovery is best-effort by design: its failures must not
+                # survive into the final exit status.
+                _discovery_failed.update(_failed)
+                _failed.clear()
+
+    def rotate():
+        if stale is not None:
+            with _failed_lock:
+                if "stale-boards" in _failed:
+                    _discovery_failed["stale-boards"] = _failed.pop(
+                        "stale-boards")
+        # PHASE BOUNDARY (see the note in run_all_legacy.py): discovery ends
+        # here, after stale_boards and before rotation.
+        _dag["t_disc_end"] = time.time()
+        if rotates:
+            _set_phase("rotating")
+            for fam in rotates:
+                rotate_family(fam, _run["dry"])
+        elif args.resume:
+            say("[rotate] --resume: keeping JSONLs + state files")
+        _set_phase("refresh")
+        _dag["growth0"] = _norm_sizes()
+    rotate._rotates = tuple(rotates)
+
+    def refresh_end():
+        # standing discovery is best-effort: never part of the exit status.
+        with _failed_lock:
+            if "standing" in _failed:
+                _discovery_failed["standing"] = _failed.pop("standing")
+        _dag["t_refresh_end"] = time.time()
+        # Measured BEFORE norm_dedupe, which rewrites these files in place.
+        _dag["growth1"] = _norm_sizes()
+        if not _run["dry"]:
+            _rowcheck_sweep()
+            _write_fetch_ok(_dag["medians"])
+            # Every row check and the ledger are in: STALE-GEN escalates
+            # here, before the build, so nothing later can miss it.
+            _stale_gen_check()
+        _set_phase("build")
+
+    def report():
+        _set_phase("report")
+        if bg_chains:
+            alive = _dag["tracker"].unfinished(bg_chains)
+            if alive:
+                say(f"[disc] waiting on {alive} background discovery "
+                    f"chain(s)")
+        _dag["t_bg"] = time.time()
+
+    def bg_join():
+        # They have had the whole refresh + build to finish; @bg_join cannot
+        # start before every one of them is terminal (its deps), so the run
+        # never exits while one is mid-write.
+        if bg_chains:
+            say(f"[disc] background discovery joined "
+                f"({(time.time() - _dag['t_bg']) / 60:.1f} min waited)")
+            # BY TAG ONLY -- a blanket clear would also swallow every
+            # refresh and build failure, which must still exit 1.
+            with _failed_lock:
+                for _tag in _bg_tags:
+                    if _tag in _failed:
+                        _discovery_failed[_tag] = _failed.pop(_tag)
+        # Every fatal=False chain is best-effort.  A no-op after the three
+        # hand-offs above (barrier, stale-boards, standing) -- kept so the
+        # invariant does not depend on where those sit.
+        with _failed_lock:
+            for _tag in nonfatal:
+                if _tag in _failed:
+                    _discovery_failed[_tag] = _failed.pop(_tag)
+
+    def summary():
+        _summary_tail()
+
+    def done():
+        _dag["watch_stop"].set()
+        _set_phase("done")
+
+    rows.append(_internal("disc_barrier", fg_last, disc_barrier))
+    main_prev = [_b("disc_barrier")]
+    if stale is not None:
+        sb = _chain_rows("stale-boards", stale, "discovery", fail_soft=False,
+                         first_after=(_b("disc_barrier"),), fatal=False)
+        rows += sb
+        main_prev.append(sb[-1].id)
+    rows.append(_internal("rotate", main_prev, rotate,
+                          ("rotating", "refresh") if rotates
+                          else ("refresh",)))
+
+    # ---- refresh chains (all start after @rotate)
+    joined = [_b("rotate")]
+    for tag, steps in refresh:
+        if not steps:
+            continue
+        first = [_b("rotate")]
+        res, prio, soft, sheet = {}, 0, False, None
+        w = WEIGHT.get(tag, 0)
+        if w:
+            res[jb_dag.EGRESS] = w      # gated(): a weighted permit
+        if tag == "prelude":
+            # fail-soft: tenants_restore runs after ats_mine_tenants
+            # whatever its outcome (B11) -- it is the row that acts on a
+            # failure.  The snapshot before it never fails.
+            soft = True
+        elif tag == "workday":
+            first += after_last("prelude")
+            res[jb_dag.EGRESS] = w
+            prio = WORKDAY_PRIORITY
+        elif tag == "standing":
+            # independent steps: a failed alias rebuild or a timed-out
+            # discover_standing must not cost secondary_sites
+            first += after_last("prelude", "phenom-disc")
+            soft = True
+        elif tag in TENANT_WAITERS:
+            first += after_last("prelude")
+            res[jb_dag.EGRESS] = w      # weight 0 still queues behind workday
+            if tag == "atstail-rest":
+                # B3: after zoho, which rewrites the zohorecruit rows of the
+                # atstail.jsonl + state this chain appends to.  Optional: no
+                # edge when zohorecruit is not planned (--skip/--only).
+                first.append(jb_dag.Dep(ZOHO_ROW, optional=True))
+        elif tag == "getro":
+            sheet = post.get(tag)
+        elif tag == "ats":
+            first += after_last("getro")
+        else:
+            first += after_last(*[d for d, c in DEFERRED_DISC.items()
+                                  if c == tag])
+            sheet = post.get(tag)
+        cr = _chain_rows(tag, steps, "refresh", fail_soft=soft,
+                         first_after=tuple(first), resources=res,
+                         priority=prio, fatal=tag != "standing")
+        if tag == "ats":
+            cr[0].launch_note = ("getro", "[ats] getro chain failed - running "
+                                          "against the existing slug list")
+        rows += cr
+        joined.append(cr[-1].id)
+        if sheet:
+            # The family's build sheet, right after its chain -- only when
+            # the chain succeeded (needs), recorded as "<tag>-sheet".
+            sh = _chain_rows(tag + "-sheet", sheet, "sheet", fail_soft=False,
+                             first_needs=(cr[-1].id,))
+            rows += sh
+            joined.append(sh[-1].id)
+    rows.append(_internal("refresh_end", joined, refresh_end, ("build",)))
+
+    # ---- the build tail: fail-soft, every builder independent
+    b = _chain_rows("build", tail, "build", fail_soft=True,
+                    first_after=(_b("refresh_end"),))
+    rows += b
+    rows.append(_internal("report", [b[-1].id] if b else [_b("refresh_end")],
+                          report, ("report",)))
+    rows.append(_internal("bg_join", [_b("report")] + bg_last, bg_join))
+    rows.append(_internal("summary", [_b("bg_join")], summary))
+    rows.append(_internal("done", [_b("summary")], done, ("done",)))
+    # B10: the reports, after the summary and phase=done (see REPORTS).
+    # "@"-named internal rows with no phase: the plan goldens contract them
+    # out like @summary, so no golden moves.
+    prev_r = _b("done")
+    for name, fn in REPORTS:
+        rows.append(_internal(name, [prev_r], _report_row(fn)))
+        prev_r = _b(name)
+
+    nonfatal = {r.chain for r in rows if not r.fatal}
+    table = _deadline_table()
+    _deadline_gaps(rows, table)
+    for r in rows:
+        if r.argv is not None:
+            r.deadline = _row_deadline(r, table)
+    _declare_atstail_writes(rows)
+    return rows
+
+
+def _declare_atstail_writes(rows):
+    """zoho_fetch (ATSTAIL_REFRESH rewrites the zohorecruit rows on attempt
+    1) and atstail_fetch_rest (appends five families) share
+    contract_norm/atstail.jsonl and atstail_fetch_state.json.  Declared, so
+    jb_dag checks them: the `after` edge plan_rows gives atstail_fetch_rest
+    (B3) is what makes the pair legal -- there is no waiver any more, and a
+    table that loses the edge is refused as a write conflict."""
+    by_id = {r.id: r for r in rows}
+    z = by_id.get(ZOHO_ROW)
+    a = by_id.get("atstail-rest/atstail_fetch_rest")
+    jsonl = os.path.join(NORM, "atstail.jsonl")
+    state = p("atstail_fetch_state.json")
+    if z is not None:
+        z.writes = (jb_dag.Write(jsonl, "rmw"), jb_dag.Write(state, "rmw"))
+    if a is not None:
+        a.writes = (jb_dag.Write(jsonl, "append"),
+                    jb_dag.Write(state, "rmw"))
+
+
+# ---------------------------------------------------------------- execution
+class _ChainTracker:
+    """Per-chain bookkeeping off jb_dag's on_event (one terminal event per
+    row).  Legacy gated() set _chain_ok[tag] the moment a REFRESH chain
+    finished, before its sheet -- the row-check sweep and the prune read it;
+    the background join counted the chains still running."""
+
+    def __init__(self, graph):
+        self.lock = threading.Lock()
+        self.ids, self.cls, self.outcome = {}, {}, {}
+        self.started = set()
+        for rid in graph.order:
+            r = graph.rows[rid]
+            self.ids.setdefault(r.chain, []).append(rid)
+            self.cls[r.chain] = r.cls
+
+    def on_event(self, event, row, detail):
+        if event == "start":
+            with self.lock:
+                self.started.add(row.id)
+            return
+        with self.lock:
+            self.outcome[row.id] = detail if event == "end" else event
+            ids = self.ids[row.chain]
+            if (self.cls[row.chain] == "refresh"
+                    and all(i in self.outcome for i in ids)):
+                # A deadline PARTIAL is "ok" to jb_dag but not a clean
+                # chain: it stopped mid-pass (see _deadline_cut).
+                _chain_ok[row.chain] = (all(self.outcome[i] == "ok"
+                                            for i in ids)
+                                        and row.chain not in _deadline_cut)
+            # "end"/failed with no "start": jb_dag could not launch the row
+            # (its pool acquire raised, or its thread would not start), so
+            # _dag_execute never ran and nothing recorded it -- the run would
+            # exit 0 with a chain that never ran.  Recorded like a failed
+            # step.  Internal rows are the caller's (main()'s `broke`).
+            unlaunched = (event == "end" and detail == "failed"
+                          and row.id not in self.started
+                          and row.cls != "internal")
+        if unlaunched:
+            with _failed_lock:
+                prev = _failed.get(row.chain)
+                _failed[row.chain] = (f"{prev},{row.name}" if prev
+                                      else row.name)
+            say(f"[{row.chain}] FAIL {row.name}: could not be started "
+                f"(traceback above) — recorded as failed")
+
+    def unfinished(self, chains):
+        with self.lock:
+            return sum(1 for c in chains
+                       if not all(i in self.outcome
+                                  for i in self.ids.get(c, ())))
+
+
+def _dag_execute(row):
+    """A worker row: its Step through run_step, with legacy run_chain's
+    failure accounting -- _failed[tag] accumulates the failed step names;
+    an exception records "<tag>:<Exception>" and aborts the rest of the
+    chain (fail-soft included); dep-skipped rows are never recorded.  The
+    try covers the WHOLE body: an exception in the launch note or to_step()
+    used to escape to jb_dag, which marked the row failed while nothing
+    recorded it in _failed (exit 0 with a chain that never ran)."""
+    tag = row.chain
+    try:
+        note = getattr(row, "launch_note", None)
+        if note and _failed.get(note[0]):
+            say(note[1])
+        if tag in _aborted:
+            return False
+        if _resume_skipped(row):        # B7: a carried FALLBACK chain
+            return True
+        ok = run_step(row.to_step(), tag, _run["dry"])
+    except Exception as e:  # noqa: BLE001 — a chain must never take the run down
+        with _failed_lock:
+            _failed[tag] = f"{tag}:{type(e).__name__}"
+            _aborted.add(tag)
+        say(f"[{tag}] CHAIN ABORTED: {type(e).__name__}: {e}")
+        return False
+    if not ok:
+        with _failed_lock:
+            prev = _failed.get(tag)
+            _failed[tag] = f"{prev},{row.name}" if prev else row.name
+    elif row.cls == "build":
+        _clear_sheet_failure(row.name)
+    return ok
+
+
+def _clear_sheet_failure(name):
+    """B9 (2026-11-25): the build tail just built sheet `name` -- the tail's
+    own copy of a family's build sheet, which runs exactly when its
+    refresh-chain copy did not mark it built.  A "<tag>-sheet" failure for
+    that same sheet is then repaired, not a failure of the night: the
+    master on disk is this run's.  It used to keep the run at exit 1 (and
+    the chain's status file at FAILED) for a sheet that was rebuilt."""
+    tr = _dag.get("tracker")
+    with _failed_lock:
+        for tag in [t for t in _failed if t.endswith("-sheet")]:
+            names = ({rid.split("/", 1)[1] for rid in tr.ids.get(tag, ())}
+                     if tr is not None else set())
+            if name in names or name in _failed[tag].split(","):
+                say(f"[build] {name} rebuilt in the build tail — clearing "
+                    f"the refresh-time {tag} failure ({_failed.pop(tag)})")
+
+
+def _dag_internal(row):
+    row.func()
+    return True
+
+
+def _run_dag(graph):
+    tracker = _ChainTracker(graph)
+    _dag["tracker"] = tracker
+    # The egress cap: see the note above GATE (160; RUN_ALL_CONC overrides).
+    pools = jb_dag.Pools({jb_dag.EGRESS: _egress_cap()})
+    return jb_dag.run(graph, _dag_execute, pools=pools, stop=_stopping,
+                      main_thread=_dag_internal, on_event=tracker.on_event)
+
+
+def _summary_tail():
+    """@summary: the finish line, the masters, the summary -- legacy
+    main()'s report section less the reports, which run after @done since
+    2026-11-25 (B10, REPORTS)."""
+    t0, dry, medians = _dag["t0"], _run["dry"], _dag["medians"]
+    t_disc_end, t_refresh_end = _dag["t_disc_end"], _dag["t_refresh_end"]
+    _end = time.time()
+    say(f"run_all finished in {(_end - t0) / 60:.1f} min "
+        f"(discovery {(t_disc_end - t0) / 60:.1f} / "
+        f"refresh {(t_refresh_end - t_disc_end) / 60:.1f} / "
+        f"build {(_end - t_refresh_end) / 60:.1f})")
+    for name in MASTERS:
+        q = p(name)
+        if os.path.exists(q):
+            mt = datetime.fromtimestamp(os.path.getmtime(q), tz=timezone.utc)
+            say(f"  {name}: {os.path.getsize(q) / 1e6:.1f} MB, "
+                f"updated {mt.strftime('%Y-%m-%d %H:%M')}Z")
+        else:
+            say(f"  {name}: MISSING")
+    snap = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    xlsx = p(f"All_Jobs_{snap}.xlsx")
+    if os.path.exists(xlsx):
+        # Stamp the mtime.  Under --csv-only this branch would otherwise
+        # report a workbook an EARLIER run wrote today as if it were this
+        # run's output -- the same shape as the stale-master trap the chain
+        # gate exists to catch.
+        xmt = datetime.fromtimestamp(os.path.getmtime(xlsx), tz=timezone.utc)
+        say(f"  All_Jobs_{snap}.xlsx: {os.path.getsize(xlsx) / 1e6:.1f} MB, "
+            f"written {xmt.strftime('%Y-%m-%d %H:%M')}Z")
+    elif os.environ.get("ALL_JOBS_XLSX") == "1":
+        say(f"  All_Jobs_{snap}.xlsx: MISSING (ALL_JOBS_XLSX=1 was set)")
+    else:
+        say("  All_Jobs xlsx: skipped (ALL_JOBS_XLSX=1 to write it)")
+    # The reports that used to run here (coverage_report, slug_channel_report,
+    # host_census x2) and the key check run AFTER @done since 2026-11-25
+    # (B10): see REPORTS below.
+    if not dry:
+        try:
+            _summary(t0, t_disc_end, t_refresh_end, _dag["growth0"],
+                     _dag["growth1"], medians)
+        except Exception as e:  # noqa: BLE001 — a report must not wedge the marker
+            say(f"[summary] WARN failed: {type(e).__name__}: {e}")
+
+
+# ---- the reports, after @done (spec 2026-11-25 B10) -------------------------
+# They read the finished master and write only their own report files, so
+# nothing in the night waits on them any more: they used to run inside
+# @summary, BEFORE the summary, last_success and phase=done were written --
+# 10-40 min a night in which a kill left a finished night marked
+# interrupted, and their children (bare subprocess.run) outlived run_all.
+# Now each is an internal row after @done whose child is _report_proc's
+# (in _active, so a SIGTERM reaches it), and a SIGTERM in this stretch
+# leaves the marker at `done` (_on_signal).  Non-fatal: a report never
+# raises out of its row.
+#
+# The standing backlog.  Both existing censuses answer only "how is family X
+# doing?" against a closed list -- ats_mine_tenants has 19 regexes and
+# coverage_report has a FAMS table -- so a platform nobody has written a rule
+# for is invisible to the build queue rather than merely unbuilt.
+# host_census is the one report whose output is the UNKNOWN tail, so it has
+# to run unattended or it stops being read.
+def _report_master():
+    """The master the reports read, or None (dry run / no master)."""
+    q = p("all_jobs_master.csv")
+    return None if _run["dry"] or not os.path.exists(q) else q
+
+
+def _report_coverage():
+    # Board-level coverage first: it reports how much of what we already
+    # KNOW about we are actually reaching, and its default mode is one
+    # second.  This is the report that surfaced "workable 21,370 known /
+    # 4,436 reached".  --with-rows --with-master is the useful-but-slow mode
+    # (streams ~5.5 GB of JSONL + master); opt in with RUN_ALL_COVERAGE_FULL=1.
+    if _report_master() is None:
+        return
+    say("[report] coverage_report — boards known vs reached")
+    cov = ["coverage_report.py"]
+    if os.environ.get("RUN_ALL_COVERAGE_FULL") == "1":
+        cov += ["--with-rows", "--with-master"]
+    _report_proc("coverage_report", cov, 3600)
+
+
+def _report_slug_channel():
+    # Which discovery channel delivers live boards nobody else found
+    # (wayback / altdisc / srdir / guess ...).  Seconds; reads only candidate
+    # CSVs, board lists and the ats yield ledgers.
+    if _report_master() is None:
+        return
+    say("[report] slug_channel_report — live boards per channel")
+    _report_proc("slug_channel_report", ["slug_channel_report.py"], 600)
+
+
+def _report_host_census():
+    # Un-piped apply-url apexes AND company careers hosts, one pass (--both:
+    # the apex census cannot see careers subdomains at all -- it collapses
+    # careers.bankofamerica.com to bankofamerica.com and its SKIP_LABEL drops
+    # exactly the jobs/careers/apply/talent labels -- so --subdomain buckets
+    # by full host; they used to be two full reads of the master).
+    master = _report_master()
+    if master is None:
+        return
+    say("[report] host_census --both — un-piped apply-url apexes + company "
+        "careers hosts")
+    _report_proc("host_census", ["host_census.py", master, "--both",
+                                 "--top", "40", "--sub-min", "50"], 3600)
+
+
+def _report_verify_keys():
+    """KEYS: when this run rebuilt the master, then written back into the
+    summary JSON (it is written with keys null by @summary)."""
+    master = _report_master()
+    if master is None or os.path.getmtime(master) < _dag["t0"]:
+        return
+    keys = _verify_keys()
+    try:
+        with open(SUMMARY_FILE, encoding="utf-8") as f:
+            summ = json.load(f)
+        if summ.get("run_id") != _run["run_id"]:
+            raise ValueError(f"it is run {summ.get('run_id')}'s")
+        summ["keys"] = keys
+        _atomic_json(SUMMARY_FILE, summ)
+    except (OSError, ValueError) as e:
+        say(f"[summary] WARN keys not written back: {type(e).__name__}: {e}")
+
+
+def _report_row(fn):
+    """A report as a row body: never raises (an internal row that raised
+    would abort the run -- abort_on_error -- for a report)."""
+    def _body():
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001 — a report is never fatal
+            say(f"[report] WARN {fn.__name__}: {type(e).__name__}: {e}")
+    _body.__name__ = fn.__name__
+    return _body
+
+
+# (row name, body), run in this order after @done.
+REPORTS = (("report_coverage", _report_coverage),
+           ("report_slug_channel", _report_slug_channel),
+           ("report_host_census", _report_host_census),
+           ("verify_keys", _report_verify_keys))
+
+
+# ---------------------------------------------------------------- engine
+def _warn_stderr(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def _fresh_run_id():
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _carried_run_id(prev, args):
+    """The interrupted run's id when this run resumes it (ats_fetch's
+    ATS_RUN_ID must not change mid-generation), else None.  --build-only
+    carries the pairs but fetches nothing, so it gets its own id."""
+    carry = _past_rotation(prev) and (args.resume or args.build_only)
+    return (prev.get("run_id") if carry and args.resume else None) or None
+
+
+def _exec_legacy(why):
+    """Replace this process with run_all_legacy.py, same argv.  Only ever
+    called before the guard: nothing has been written or locked yet."""
+    say(f"[engine] {why}: running {os.path.basename(LEGACY_SCRIPT)}")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        os.execv(sys.executable, [sys.executable, LEGACY_SCRIPT,
+                                  *sys.argv[1:]])
+    except OSError as e:
+        _refuse(f"engine: cannot exec {LEGACY_SCRIPT}: {e}")
+
+
+def _build_graph(args, fams, fallback=True):
+    """plan_rows -> jb_dag.build.  Refused (or crashed) before the guard ->
+    ENGINE FALLBACK on stdout AND stderr, then the legacy file runs the
+    night.  After the guard (fallback=False) it refuses instead: never fall
+    back mid-run."""
+    try:
+        return jb_dag.build(plan_rows(args, fams), deadline_required=True,
+                            warn=_warn_stderr)
+    except Exception as e:  # noqa: BLE001 — any planning failure falls back
+        if isinstance(e, jb_dag.PlanError):
+            why = "; ".join(e.problems)
+        else:
+            import traceback
+            traceback.print_exc()
+            why = f"plan_rows crashed: {type(e).__name__}: {e}"
+        if not fallback:
+            _refuse(f"the step table was refused after the guard: {why}")
+        msg = f"ENGINE FALLBACK: {why}"
+        _warn_stderr(msg)
+        say(msg)
+        _exec_legacy("plan refused")
+
+
+def _plan_dump(graph, args, carried):
+    """Graph.dump() + what tools/plan_norm compares beside it: the egress
+    admission relation, rotated families, phases, fresh/carried run id, and
+    the real base/home/run id for its $BASE / ~ / <RUN_ID> substitution."""
+    d = graph.dump()
+    rows = graph.rows
+    prio = [rid for rid in graph.order
+            if rows[rid].priority > 0 and jb_dag.EGRESS in rows[rid].resources]
+    behind = set()
+    for pid in prio:
+        # Held behind P's admission: lower-priority egress participants
+        # whose readiness comes from the same (non-barrier) deps as P.
+        same = {x.ref for x in graph.preds(pid)
+                if rows[x.ref].cls != "internal"}
+        for rid in graph.order:
+            r = rows[rid]
+            if (same and rid != pid and jb_dag.EGRESS in r.resources
+                    and r.priority < rows[pid].priority
+                    and same <= {x.ref for x in graph.preds(rid)}):
+                behind.add(rid)
+    phases = [ph for rid in graph.order if rows[rid].cls == "internal"
+              for ph in getattr(rows[rid].func, "_phases", ())]
+    d.update(admission={"priority": sorted(prio), "behind": sorted(behind)},
+             rotated_families=list(rows[_b("rotate")].func._rotates),
+             phases=phases, run_id="carried" if carried else "fresh",
+             subst={"base": BASE, "home": os.environ.get("HOME", ""),
+                    "run_id": _run["run_id"]})
+    return d
+
+
+def _dump_plan(args, fams):
+    """--dump-plan: the validated table as JSON on stdout, then exit.  Runs
+    before the guard / lock / marker / caffeinate / watchers and writes
+    nothing; build_plan's own say() lines and jb_dag's lint go to stderr so
+    stdout is one JSON document."""
+    out = sys.stdout
+    sys.stdout = sys.stderr
+    try:
+        _run["dry"], _run["resume"] = True, args.resume  # belt: no marker
+        carried = _carried_run_id(_load_state(), args)
+        _run["run_id"] = carried or _fresh_run_id()
+        try:
+            graph = jb_dag.build(plan_rows(args, fams),
+                                 deadline_required=True, warn=_warn_stderr)
+        except jb_dag.PlanError as e:
+            _warn_stderr("PLAN REFUSED: " + "; ".join(e.problems))
+            sys.exit(EXIT_REFUSED)
+        doc = _plan_dump(graph, args, bool(carried))
+    finally:
+        sys.stdout = out
+    json.dump(doc, sys.stdout, indent=1, sort_keys=True)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
 # ---------------------------------------------------------------- main
-def main():
+def _parse_args(argv=None):
     ap = argparse.ArgumentParser(
         description="Refresh every job pipeline and rebuild the monolithic "
                     "All_Jobs workbook.",
@@ -3118,7 +5859,10 @@ def main():
                     help="comma list of families NOT to refresh")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the plan, execute nothing")
-    args = ap.parse_args()
+    ap.add_argument("--dump-plan", action="store_true",
+                    help="print the validated step table as JSON and exit "
+                         "(before the guard; writes nothing)")
+    args = ap.parse_args(argv)
 
     # DEFAULT_OFF families are reachable only by naming them in --only.
     pool = FAMILIES if args.only else [f for f in FAMILIES
@@ -3132,13 +5876,42 @@ def main():
                      f"{', '.join(FAMILIES)})")
     if args.build_only:
         fams = []
+    return args, fams
 
-    os.makedirs(LOGS, exist_ok=True)
+
+def main():
+    # ---- engine: before ANYTHING else (parse, plan, guard, lock, marker)
+    engine = (os.environ.get("RUN_ALL_ENGINE") or "dag").strip().lower()
+    if engine == "legacy":
+        _exec_legacy("RUN_ALL_ENGINE=legacy")
+    elif engine != "dag":
+        _refuse(f"RUN_ALL_ENGINE={engine!r} — want dag (the default) or "
+                f"legacy")
+    args, fams = _parse_args()
+    if args.dump_plan:
+        _dump_plan(args, fams)
+        return
     dry = args.dry_run
     _run["dry"], _run["resume"] = dry, args.resume
     t0 = time.time()
+
+    # ---- the plan, validated before anything is written: a refused table
+    # falls back to the legacy file here, with nothing to undo.  The run id
+    # is baked into step envs (ATS_RUN_ID, RUN_ALL_RUN_ID), so it is fixed
+    # now from the marker the guard is about to read.
+    graph = planned_carry = None
+    if not args.rollback:
+        planned_carry = _carried_run_id(_load_state(), args)
+        _run["run_id"] = planned_carry or _fresh_run_id()
+        graph = _build_graph(args, fams)
+
+    os.makedirs(LOGS, exist_ok=True)
     say(f"run_all: families={fams or '(build only)'} discover={args.discover} "
         f"resume={args.resume} dry_run={dry}")
+    if graph is not None:
+        say(f"[engine] dag: {len(graph.order)} rows in "
+            f"{len({r.chain for r in graph.rows.values()})} chains "
+            f"(RUN_ALL_ENGINE=legacy runs {os.path.basename(LEGACY_SCRIPT)})")
 
     # ---- guard, preflight, marker
     # Nothing is written before the guard and preflight pass: a refused run
@@ -3171,8 +5944,12 @@ def main():
     carry = _past_rotation(prev) and (args.resume or args.build_only)
     # --resume keeps the interrupted run's id (ats_fetch's ATS_RUN_ID must
     # not change mid-generation); --build-only fetches nothing, so gets its own.
-    _run["run_id"] = (prev.get("run_id") if carry and args.resume else None) \
-        or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    carried = _carried_run_id(prev, args)
+    if carried != planned_carry:
+        # The marker changed between the plan and the guard (a run that was
+        # still finishing): re-plan with the id the guard's marker implies.
+        _run["run_id"] = carried or _fresh_run_id()
+        graph = _build_graph(args, fams, fallback=False)
     # The date the data was FETCHED -- what the next new-jobs diff counts
     # "posted since" from.  A resume or a build-only re-entry did not fetch it.
     if args.build_only or carry:
@@ -3197,9 +5974,13 @@ def main():
             if args.build_only and prev.get("rowcheck"):
                 # Nothing is fetched, so the verdicts that run already
                 # reached (and any fallback it already made) still stand.
-                # Under --resume they do NOT: stateless fetchers re-fetch.
                 _state["rowcheck"] = dict(prev["rowcheck"])
                 _rowcheck.update(prev["rowcheck"])
+            elif args.resume and prev.get("rowcheck"):
+                # Under --resume only the FALLBACK verdicts stand (B7): an
+                # ok chain re-fetches and is checked again, a fallen-back
+                # one is not re-fetched (see _resume_skip).
+                _carry_fallbacks(prev)
         _state.update(pid=os.getpid(), run_id=_run["run_id"],
                       argv=sys.argv[1:], started_utc=_now(),
                       fetch_started_utc=fetch_started,
@@ -3224,341 +6005,19 @@ def main():
         threading.Thread(target=_disk_guard, args=(watch_stop,),
                          daemon=True).start()
 
-    discover, refresh, tail, post = build_plan(args, fams)
-
-    # phenom-disc is DEFERRED rather than joined at the barrier: it has been
-    # the barrier's last chain in every run since 2026-09-07 (919-1,913s), yet
-    # the only thing that reads what it writes is phenom_fetch.  It reads the
-    # master + phenom_candidates.csv, writes tenants/phenom.csv atomically
-    # (phenom_discover_boards.py:496-519), and the prelude writes
-    # tenants/phenom_cx.csv, not phenom.csv -- so only the phenom refresh
-    # chain waits for it, and the barrier lifts at the next-slowest chain
-    # (dover-disc; 5.6-6.6 min earlier, measured on the last four runs).
-    # gh-disc and dover-disc stay on the barrier: both read
-    # getro_all_jobs.jsonl, which rotation moves.
-    # The event is pre-set when phenom-disc is not planned: it lives under
-    # `tail` while the phenom fetch lives under `portals`, so --only portals
-    # --discover would otherwise wait forever.
-    deferred = {"phenom-disc": threading.Event()}
-    for _tag, _ev in deferred.items():
-        if not any(tag == _tag for tag, _ in discover):
-            _ev.set()
-
-    # ---- discovery (uses the PREVIOUS crawl's data, so runs pre-rotation)
-    if discover:
-        # The slug sweep produces rippling_candidates.csv / personio_
-        # candidates.csv, so the chains that consume them must wait for it.
-        # Same Event contract as the ats-waits-for-getro wiring below: the
-        # event is pre-set when the producer is not part of this run, or the
-        # waiters would block forever.
-        slugs_done = threading.Event()
-        if not any(tag == "slugs" for tag, _ in discover):
-            slugs_done.set()
-        # workday-disc parses slug_wayback_urls.txt, and ONLY a --cdx run
-        # rewrites that dump.  The crawl is opt-in and off, so the file has
-        # not moved since 2026-08-26 -- waiting on the slug sweep blocks 562s
-        # of real workday discovery behind 3,890s of a producer that cannot
-        # affect its input.  Keep the wait only when the crawl that would
-        # rewrite the dump is actually going to run.
-        # rippling-disc joins workday-disc on the same reasoning, measured
-        # 2026-09-05: the sweep moved rippling_candidates.csv 2,703 -> 2,703
-        # and rippling_probe_boards returned a byte-identical "2560 boards
-        # (1887 live, 673 empty)" in 0s.  Only a real CDX crawl can change its
-        # input, and the crawl is opt-in and off, so waiting on the sweep
-        # blocked a 1-second probe behind 2,990s of a producer that cannot
-        # affect it.  Both waits come back the moment the crawl is enabled.
-        waiters = set()
-        if os.environ.get("CDX_ENABLE") == "1":
-            waiters |= {"workday-disc", "rippling-disc"}
-
-        # BACKGROUND: started here, joined AFTER the build tail.
-        #
-        # The discovery join is a barrier -- the slowest chain gates every
-        # fetcher, whether or not anything depends on it.  Measured 2026-09-05:
-        # the last tenant-writing chain (phenom-disc) finished 01:31:37, but
-        # the barrier did not lift until 02:04:12, because these two were still
-        # running.  What that 32m35s bought, against 14 held-back families:
-        #     slugs     2,990s -> +6 candidate slugs, 0 net-new live boards
-        #     alt-disc  2,649s -> 0 new candidates (0 on 09-04 too)
-        # Neither writes tenants/*.csv, so neither can affect the prelude's
-        # merge.  Both write grow-only candidate CSVs that the refresh reads at
-        # file level, so a sweep landing mid-refresh hands it the previous
-        # list -- 105,058 of 105,064 rows, 99.994% -- and the remainder is
-        # picked up next run because candidates never shrink.
-        #
-        # THE WRITE THEY NOW RACE IS ATOMIC.  slug_discover_boards.py:553 was a
-        # plain open(...,"w") over personio_candidates.csv and rippling-tenant_
-        # candidates.csv, which personio_fetch_jobs and rippling_tenant_fetch
-        # read during the refresh; that is a truncation race and it had to be
-        # fixed (tmp + os.replace) before this was safe.  alt_discover_boards
-        # already wrote atomically at :622.  Do not background a third chain
-        # without checking the same thing.
-        #
-        # THE WRITES THEY RACE EACH OTHER ON ARE NOW LOCKED (2026-09-16).
-        # Atomic stopped torn reads, but slugs and alt-disc both REWRITE the
-        # same candidate CSVs, and the sweep's 50-minute-old snapshot was
-        # overwriting alt-disc's merges (137 bamboohr, 95 breezy, 138
-        # recruitee missing).  Every candidate writer now holds
-        # candidates_common.csv_lock around read-modify-replace, which is what
-        # admits vendor-dir and slug-guess here: both write only through
-        # locked_merge and tmp+os.replace sidecars.
-        background = {"slugs", "alt-disc", "vendor-dir", "slug-guess"}
-        if os.environ.get("CDX_ENABLE") == "1":
-            # A real crawl DOES move rippling-disc's input, so the barrier is
-            # correct again -- and its waiter sits in the foreground, so
-            # backgrounding the producer would only move the block, not remove
-            # it.  Keep the sweep in the foreground whenever it can crawl.
-            background.discard("slugs")
-        if os.environ.get("DISC_JOIN_ALL") == "1":
-            background = set()  # escape hatch: restore the old barrier
-            deferred_on = False
-        else:
-            deferred_on = True
-        _bg_tags.update(background)
-        if deferred_on:
-            _bg_tags.update(deferred)
-        # A DISCOVER STEP MUST NOT STRAND ITS PROBE.  These chains are
-        # [discover, probe], and run_chain is fail-fast, so when the discover
-        # step exited 1 the probe was skipped — even though it needs nothing
-        # from that step beyond a candidate CSV that is already on disk, and
-        # even though alt_discover_boards had just added rows to it. Measured
-        # 2026-09-02 during the Wayback outage: 74 lever and 247 greenhouse
-        # alt-discovered candidates went unprobed for the whole run, while
-        # ashby's 240 sailed through purely because ashby_fetch_jobs lives in
-        # the refresh phase instead. The wiring was the difference, not the
-        # scripts.
-        #
-        # The discover steps no longer fail for a CDX outage (the crawl is
-        # opt-in and wrapped), so this is a belt to that braces: any OTHER
-        # discover failure still leaves the probe to do its job.
-        soft = {"lever-disc", "gh-disc"}
-        threads = []
-        for tag, steps in discover:
-            if tag == "slugs":
-                th = threading.Thread(
-                    target=run_chain, args=(tag, steps, dry, slugs_done))
-            elif tag in waiters:
-                def slug_waiter(tag=tag, steps=steps):
-                    slugs_done.wait()
-                    if _failed.get("slugs"):
-                        say(f"[{tag}] slug sweep failed — running against the "
-                            f"existing candidate list")
-                    run_chain(tag, steps, dry)
-                th = threading.Thread(target=slug_waiter)
-            elif tag in deferred:
-                th = threading.Thread(
-                    target=run_chain,
-                    args=(tag, steps, dry, deferred[tag]))
-            else:
-                th = threading.Thread(
-                    target=run_chain,
-                    args=(tag, steps, dry, None, tag in soft))
-            later = tag in background or (deferred_on and tag in deferred)
-            (_bg_threads if later else threads).append(th)
-        for t in threads + _bg_threads:
-            t.start()
-        for t in threads:
-            t.join()
-        if _bg_threads:
-            names = sorted(background | (set(deferred) if deferred_on
-                                         else set()))
-            say(f"[disc] {len(_bg_threads)} chain(s) still running past the "
-                f"barrier ({', '.join(names)}); only their consumers wait "
-                f"for them — joined after the build tail")
-        # Under _failed_lock: a deferred chain can fail concurrently, and a
-        # failure landing between the update and the clear would be lost.
-        with _failed_lock:
-            if _failed:
-                say(f"discovery failures: {_failed} — continuing with the "
-                    f"existing board lists")
-                # Discovery is best-effort by design (Wayback CDX is
-                # rate-limited and flaky), so its failures must not survive
-                # into the final exit status — otherwise every --discover run
-                # exits 1 even though the refresh and build phases both
-                # succeeded.
-                _discovery_failed.update(_failed)
-                _failed.clear()
-        if not deferred_on:
-            for _ev in deferred.values():
-                _ev.wait()
-
-    # PHASE BOUNDARY.  The three phases are strictly serial and each has a
-    # different bottleneck, so a single total is unattributable.  The
-    # 2026-09-04 run reported "433.6 min" against 08-20's "169.2 min" and the
-    # comparison was not even like-for-like -- 08-20 ran discover=False with a
-    # 45-minute workday budget -- so nobody could tell whether a change helped
-    # without hand-reconstructing timestamps out of chain_run_all.out.
-    t_disc_end = time.time()
-
-    # ---- rotation
-    if fams and not args.resume:
-        _set_phase("rotating")
-        for fam in fams:
-            rotate_family(fam, dry)
-    elif args.resume:
-        say("[rotate] --resume: keeping JSONLs + state files")
-    _set_phase("refresh")
-    growth0 = _norm_sizes()
-
-    # ---- refresh chains (parallel; ats waits for getro)
-    getro_done = threading.Event()
-    if not any(tag == "getro" for tag, _ in refresh):
-        getro_done.set()
-    # Same pre-set guard, third instance: if the prelude is not part of this
-    # run (e.g. --only remote), every tail chain would wait on it forever.
-    tenants_ready = threading.Event()
-    if not any(tag == "prelude" for tag, _ in refresh):
-        tenants_ready.set()
-    tenant_waiters = {"workday", "oracle", "icims", "adp", "paycom",
-                      "eightfold", "jobvite", "gem", "comeet", "atstail-rest",
-                      "zohorecruit"}
-    # refresh chain -> the deferred discovery chain it consumes
-    consumers = {"phenom": deferred["phenom-disc"]}
-    threads = []
-    for tag, steps in refresh:
-        ps = post.get(tag, ())
-        if tag == "prelude":
-            threads.append(threading.Thread(
-                target=gated(tag, steps, dry, done_event=tenants_ready)))
-        elif tag in tenant_waiters:
-            threads.append(threading.Thread(
-                target=gated(tag, steps, dry, wait_event=tenants_ready)))
-        elif tag == "getro":
-            threads.append(threading.Thread(
-                target=gated(tag, steps, dry, done_event=getro_done,
-                             post_steps=ps)))
-        elif tag == "ats":
-            def ats_runner(steps=steps):
-                getro_done.wait()
-                if _failed.get("getro"):
-                    say("[ats] getro chain failed - running against the "
-                        "existing slug list")
-                # Note the wait above happens BEFORE gated() acquires — see the
-                # rule in gated().
-                gated("ats", steps, dry)()
-            threads.append(threading.Thread(target=ats_runner))
-        else:
-            threads.append(threading.Thread(target=gated(
-                tag, steps, dry, wait_event=consumers.get(tag),
-                post_steps=ps)))
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-
-    # ---- normalize + build (sequential: these are the memory-heavy steps).
-    # fail_soft: each builder is an independent local transform, so a family
-    # with no JSONL yet must not stop all_jobs_build from running.
-    t_refresh_end = time.time()
-    # Measured BEFORE norm_dedupe, which rewrites these files in place.
-    growth1 = _norm_sizes()
-    if not dry:
-        _rowcheck_sweep()
-    _set_phase("build")
-    run_chain("build", tail, dry, fail_soft=True)
-    _set_phase("report")
-
-    # ---- join the backgrounded discovery chains
-    # They have had the whole refresh + build to finish (3-6h against their
-    # measured ~50 min), so this is normally instant.  It must still happen:
-    # the run cannot exit while they are mid-write, or the next run inherits a
-    # half-written candidate CSV and a state file that never got stamped.
-    if _bg_threads:
-        alive = sum(1 for t in _bg_threads if t.is_alive())
-        if alive:
-            say(f"[disc] waiting on {alive} background discovery chain(s)")
-        _t_bg = time.time()
-        for t in _bg_threads:
-            t.join()
-        say(f"[disc] background discovery joined "
-            f"({(time.time() - _t_bg) / 60:.1f} min waited)")
-        # Same contract as the foreground phase: discovery is best-effort and
-        # its failures must never decide the run's exit status.  BY TAG ONLY --
-        # a blanket _failed.clear() here would also swallow every refresh and
-        # build failure, which are exactly the ones that must still exit 1.
-        with _failed_lock:
-            for _tag in _bg_tags:
-                if _tag in _failed:
-                    _discovery_failed[_tag] = _failed.pop(_tag)
-
-    # ---- report
-    _end = time.time()
-    say(f"run_all finished in {(_end - t0) / 60:.1f} min "
-        f"(discovery {(t_disc_end - t0) / 60:.1f} / "
-        f"refresh {(t_refresh_end - t_disc_end) / 60:.1f} / "
-        f"build {(_end - t_refresh_end) / 60:.1f})")
-    for name in ("getro_jobs_master.csv", "lever_jobs_master.csv",
-                 "greenhouse_jobs_master.csv", "ashby_jobs_master.csv",
-                 "rippling_jobs_master.csv", "personio_jobs_master.csv",
-                 "yc_jobs_master.csv", "dover_jobs_master.csv",
-                 "notion_jobs_master.csv",
-                 "portals_combined_master.csv", "all_jobs_master.csv"):
-        q = p(name)
-        if os.path.exists(q):
-            mt = datetime.fromtimestamp(os.path.getmtime(q), tz=timezone.utc)
-            say(f"  {name}: {os.path.getsize(q) / 1e6:.1f} MB, "
-                f"updated {mt.strftime('%Y-%m-%d %H:%M')}Z")
-        else:
-            say(f"  {name}: MISSING")
-    snap = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    xlsx = p(f"All_Jobs_{snap}.xlsx")
-    if os.path.exists(xlsx):
-        # Stamp the mtime.  Under --csv-only this branch would otherwise
-        # report a workbook an EARLIER run wrote today as if it were this
-        # run's output -- the same shape as the stale-master trap the chain
-        # gate exists to catch.
-        xmt = datetime.fromtimestamp(os.path.getmtime(xlsx), tz=timezone.utc)
-        say(f"  All_Jobs_{snap}.xlsx: {os.path.getsize(xlsx) / 1e6:.1f} MB, "
-            f"written {xmt.strftime('%Y-%m-%d %H:%M')}Z")
-    elif os.environ.get("ALL_JOBS_XLSX") == "1":
-        say(f"  All_Jobs_{snap}.xlsx: MISSING (ALL_JOBS_XLSX=1 was set)")
-    else:
-        say("  All_Jobs xlsx: skipped (ALL_JOBS_XLSX=1 to write it)")
-    # The standing backlog.  Both existing censuses answer only "how is family
-    # X doing?" against a closed list -- ats_mine_tenants has 19 regexes and
-    # coverage_report has a FAMS table -- so a platform nobody has written a
-    # rule for is invisible to the build queue rather than merely unbuilt.
-    # This is the one report whose output is the UNKNOWN tail, so it has to run
-    # unattended or it stops being read.  Non-fatal: it is a report.
-    if not dry and os.path.exists(p_master := p("all_jobs_master.csv")):
-        try:
-            # Board-level coverage first: it reports how much of what we
-            # already KNOW about we are actually reaching, and its default mode
-            # is one second.  This is the report that surfaced "workable
-            # 21,370 known / 4,436 reached".  --with-rows --with-master is the
-            # useful-but-slow mode (streams ~5.5 GB of JSONL + master); opt in
-            # with RUN_ALL_COVERAGE_FULL=1.
-            say("[report] coverage_report — boards known vs reached")
-            cov = [sys.executable, "coverage_report.py"]
-            if os.environ.get("RUN_ALL_COVERAGE_FULL") == "1":
-                cov += ["--with-rows", "--with-master"]
-            subprocess.run(cov, cwd=BASE, timeout=3600, check=False)
-            # Which discovery channel delivers live boards nobody else found
-            # (wayback / altdisc / srdir / guess ...).  Seconds; reads only
-            # candidate CSVs, board lists and the ats yield ledgers.
-            say("[report] slug_channel_report — live boards per channel")
-            subprocess.run([sys.executable, "slug_channel_report.py"],
-                           cwd=BASE, timeout=600, check=False)
-            say("[report] host_census — un-piped apply-url apexes")
-            subprocess.run([sys.executable, "host_census.py", p_master,
-                            "--top", "40"], cwd=BASE, timeout=1800, check=False)
-            # The apex census cannot see company careers subdomains at all:
-            # it collapses careers.bankofamerica.com to bankofamerica.com and
-            # its SKIP_LABEL drops exactly the jobs/careers/apply/talent
-            # labels.  --subdomain buckets by full host instead.
-            say("[report] host_census --subdomain — company careers hosts")
-            subprocess.run([sys.executable, "host_census.py", p_master,
-                            "--subdomain", "--top", "40", "--min", "50"],
-                           cwd=BASE, timeout=1800, check=False)
-        except (OSError, subprocess.SubprocessError) as e:
-            say(f"[report] host_census skipped: {e}")
-    if not dry:
-        try:
-            _summary(t0, t_disc_end, t_refresh_end, growth0, growth1, medians)
-        except Exception as e:  # noqa: BLE001 — a report must not wedge the marker
-            say(f"[summary] WARN failed: {type(e).__name__}: {e}")
-    watch_stop.set()
-    _set_phase("done")
+    # ---- the run: discovery, barrier, rotation, refresh, build, reports
+    _dag.update(t0=t0, medians=medians, watch_stop=watch_stop)
+    results = _run_dag(graph)
+    broke = [rid for rid in graph.order
+             if graph.rows[rid].cls == "internal" and results[rid] == "failed"]
+    if broke:
+        # Legacy main() died on an exception in its serial code; the table
+        # stopped starting rows at the same point (abort_on_error).  The
+        # marker is left at the phase it reached, so the next run's guard
+        # names the re-entry.
+        say(f"[run_all] ABORTED at {broke[0]} (traceback above); the marker "
+            f"is left at phase {_run['phase']} for the next run's guard")
+        sys.exit(1)
     if _discovery_failed:
         say(f"discovery steps that failed (non-fatal): {_discovery_failed}")
     if _failed:

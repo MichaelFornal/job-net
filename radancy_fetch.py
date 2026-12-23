@@ -206,6 +206,7 @@ from datetime import datetime, timezone
 import requests
 
 import contract_common as cc
+import state_refresh
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TENANTS = os.path.join(BASE, "tenants", "radancy.csv")
@@ -377,6 +378,15 @@ def request(s, host, url, body=None, hops=0):
                     if (sp.netloc or host).lower() == host.lower() \
                             and "/search-jobs/" in sp.path:
                         return request(s, host, nxt, body, hops + 1)
+                # A bounce to the site's OWN error page is a server error,
+                # not a retired board.  17 boards (UnitedHealth, Capital One,
+                # Citi, Walgreens, Palo Alto Networks ...) were marked dead on
+                # one such 302 between 09-05 and 09-18 and never re-tried; all
+                # 17 answered live on 2026-11-10 with 59,668 postings.
+                if "/error/" in loc.lower():
+                    last = "redirect %d -> %s" % (code, loc[:80])
+                    time.sleep(5 * (attempt + 1))
+                    continue
                 raise Dead("redirect %d -> %s" % (code, loc[:120]))
             elif code in (400, 401, 403, 404, 410):
                 raise Dead("HTTP %d" % code)
@@ -914,6 +924,11 @@ _FACILITY = re.compile(
     r"warehouse|plant|store\s*#|division|region)\b", re.I)
 
 
+_ATTR_PART = re.compile(
+    r"^(?:regular|temporary|full[- ]time|part[- ]time|day shift|night shift|evening shift|flexible|"
+    r"remote|on-?site|hybrid|\d+\s*hours?)$", re.I)
+
+
 def split_location(loc):
     """-> (city, state, country).  Blank beats wrong: the repo's geo lanes read
     these columns directly.
@@ -930,6 +945,8 @@ def split_location(loc):
     if not t or NON_PLACE.match(t):
         return "", "", ""
     parts = [p.strip() for p in t.split(",") if p.strip()]
+    while len(parts) > 1 and _ATTR_PART.match(parts[-1]):
+        parts.pop()
     if len(parts) == 1:
         p = parts[0]
         if p.upper() in US_ABBR or p.lower() in US_STATES:
@@ -1204,6 +1221,23 @@ def load_tenants():
     return out
 
 
+DEAD_TTL_DAYS = float(os.environ.get("RADANCY_DEAD_TTL_DAYS") or 14)
+
+
+def _dead_expired(v):
+    """A dead mark is a verdict with a shelf life, not a tombstone.
+
+    state_refresh keeps dead entries across runs (that is right -- re-probing
+    corpses every night is waste), but with no expiry a single bad response
+    retired a board forever.  Re-probe a dead board once it is DEAD_TTL_DAYS
+    old; if it is still dead it is re-stamped and waits another cycle.
+    """
+    if v.get("status") != "dead" or not DEAD_TTL_DAYS:
+        return False
+    # one shelf-life implementation (state_refresh.looks_dead); this family's own TTL
+    return not state_refresh.looks_dead(v, ttl_days=DEAD_TTL_DAYS)
+
+
 def main():
     if not os.path.exists(TENANTS):
         print("no %s — run radancy_discover_boards.py first" % TENANTS)
@@ -1212,7 +1246,8 @@ def main():
     todo = [t for t in tenants
             if (not ONLY or t[0] in ONLY)
             and (REFRESH or (_state.get(t[0]) or {}).get("status")
-                 not in ("live", "dead"))]
+                 not in ("live", "dead")
+                 or _dead_expired(_state.get(t[0]) or {}))]
     random.shuffle(todo)
     if LIMIT:
         todo = todo[:LIMIT]

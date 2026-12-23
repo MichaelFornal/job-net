@@ -117,6 +117,10 @@ variable-length and Python 3.9's fromisoformat (which cc.ymd is built on)
 rejects anything that is not 3 or 6 digits.  See posted_of().
 
 OUT OF SCOPE: UKG Ready (secure*.saashr.com) — see ukg_candidates.csv.
+Its tenants are now mined into tenants/ukgready.csv (ats_mine_tenants) and the
+family is registered in atstail_fetch.OUT_OF_SCOPE as "ukgready": the JSON
+listing route works, but secure*.saashr.com robots.txt disallows all paths, so
+it is deliberately not fetched.
 
 Output: contract_norm/ukg.jsonl    State: ukg_fetch_state.json
 Tenants: tenants/ukg.csv           Census: ukg_candidates.csv
@@ -557,6 +561,22 @@ def page_board(s, host, tenant, uuid, company):
     return rows, (total or 0)
 
 
+_company_cache = {}     # per run: tenant -> name read off the board page ("" = none)
+
+
+def _company_for(s, host, tenant):
+    """Display name for a board whose recorded company is blank, from the board
+    page's own logo alt text.  One page per tenant per run; a failed or empty
+    read is cached as "" so it is not retried within the run."""
+    if tenant not in _company_cache:
+        try:
+            _company_cache[tenant] = company_from_page(
+                board_page(s, host, tenant)) or ""
+        except Exception:       # transient/dead: the fetch below reports it
+            _company_cache[tenant] = ""
+    return _company_cache[tenant]
+
+
 def resolve_and_fetch(s, host, tenant, uuid, company):
     """-> (host, uuid, rows, total, note).  Raises Dead / Transient.
 
@@ -568,6 +588,8 @@ def resolve_and_fetch(s, host, tenant, uuid, company):
       2. the board uuid re-read off /{TENANT}/JobBoardView, for a board whose
          uuid was rotated under a host that is still alive.
     """
+    if not company:
+        company = _company_for(s, host, tenant)
     try:
         rows, total = page_board(s, host, tenant, uuid, company)
         return host, uuid, rows, total, ""

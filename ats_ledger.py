@@ -89,13 +89,22 @@ COLD_CYCLE = int(os.environ.get("ATS_COLD_CYCLE") or 10)
 # eligible, but capped so a big discovery run cannot swamp a refresh run.
 NEW_CAP = int(os.environ.get("ATS_NEW_CAP") or 5000)
 
-# workable is excluded from tier expiry until its FIRST crawl finishes.
-# 2026-08-16: 1,877 of 21,370 slugs settled, 19,385 never fetched, ~780 boards
-# per 30-min run.  Re-fetching what it has done would consume the budget it
-# needs to reach what it has not.  coverage_report shows it at 9.3%; revisit
-# above ~95%.
+# Platforms excluded from tier expiry until their FIRST crawl finishes.
+# workable was, from 2026-08-16 (1,877 of 21,370 slugs settled, ~780 boards
+# per 30-min run): re-fetching what it had done would have consumed the budget
+# it needed to reach what it had not.
+#
+# REMOVED 2026-10-23, because the exemption outlived the crawl.  The first
+# crawl drained around 10-12 -- from 10-19 every run logged "pending boards:
+# 0" -- and nothing here ever lifted it, so 4,333 row-bearing boards froze:
+# never re-dated, never delisted.  Last good fetch at removal: 1,407 boards
+# before 08-16, 723 in August, 1,893 in September, 307 in October.  The
+# workable chain now tiers like the rest, on its own longer cycles (run_all
+# passes ATS_WARM_CYCLE/ATS_COLD_CYCLE to that process only).  Name a
+# platform here (ATS_FIRST_CRAWL=a,b) only while it has a never-fetched
+# backlog, and take it out when `pending boards` reaches 0.
 FIRST_CRAWL = {x for x in (os.environ.get("ATS_FIRST_CRAWL")
-                           or "workable").split(",") if x}
+                           or "").split(",") if x}
 
 # ---------------------------------------------------------------- io
 

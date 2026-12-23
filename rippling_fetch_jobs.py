@@ -229,8 +229,14 @@ def fetch_board(slug):
             throttle()
             try:
                 r = s.get(API % slug, timeout=TIMEOUT)
-                if r.status_code == 404:
-                    # board vanished between probe and fetch
+                if r.status_code in (404, 400):
+                    # board vanished between probe and fetch.  400 is the same
+                    # answer in another shape: {"ok": false, "error": "There
+                    # was a client validation error"} for a slug the API no
+                    # longer accepts.  It is deterministic, so six tries and
+                    # then "failed" only made run_all relaunch the whole step
+                    # three more times for one board (medcbo-inc, every run
+                    # from 2026-09-16) before the stall rule gave up.
                     return [], {}
                 if r.status_code in (429, 418, 403):
                     with _rate_lock:

@@ -209,7 +209,9 @@ FAMS += [
 ]
 
 # The six families sharing atstail_fetch_state.json, keyed "{family}:{tenant}".
-for f in ("pinpoint", "keka", "join", "zohorecruit", "taleo", "wttj"):
+for f in ("pinpoint", "keka", "join", "zohorecruit", "taleo", "wttj",
+          "clearcompany", "isolvedhire", "healthcaresource",
+          "adpmyjobs", "peopleclick"):
     FAMS.append(Fam(f, state="atstail_fetch_state.json", key_prefix=f + ":",
                     lists=(f"tenants/{f}.csv",),
                     jsonls=("contract_norm/atstail.jsonl",)))
@@ -227,6 +229,12 @@ ROWS_ONLY = {
     "arbeitsagentur": ("contract_norm/arbeitsagentur.jsonl",),
     "smallremote": ("contract_norm/smallremote.jsonl",),
     "nicheboards": ("contract_norm/nicheboards.jsonl",),
+    "staffing": ("contract_norm/staffing.jsonl",),
+    "nlx": ("contract_norm/nlx.jsonl",),
+    "builtin": ("contract_norm/builtin.jsonl",),
+    "bigtech": ("contract_norm/bigtech.jsonl",),
+    "startupboards": ("contract_norm/startupboards.jsonl",),
+    "sitemap_jobs": ("contract_norm/sitemap_jobs.jsonl",),
     "intlboards": ("contract_norm/intlboards.jsonl",),
     "intlmisc": ("contract_norm/intlmisc.jsonl",),
     "boards": ("contract_norm/boards_all.jsonl",),
@@ -292,6 +300,7 @@ def state_counts(root, fam):
         return None
     if fam.key_prefix:
         d = {k: v for k, v in d.items() if k.startswith(fam.key_prefix)}
+    d = {k: v for k, v in d.items() if not str(k).startswith("__")}   # run metadata
     if not d:
         return (0, 0, 0)
     dead = sum(1 for v in d.values() if is_dead(v))

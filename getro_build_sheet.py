@@ -11,10 +11,12 @@ Dedupe, two passes:
 
 Outputs (this directory):
   getro_jobs_master.csv          full deduped table (always complete)
-  Getro_All_Jobs_<date>.xlsx     README / All Jobs / Boards / Companies
-  getro_jobs_pdl_only.csv        only if the deduped total exceeds Excel's row
-                                 limit: jobs listed solely on People Data Labs
-                                 move here and the workbook keeps the rest.
+  Getro_All_Jobs_<date>.xlsx     README / All Jobs / Boards / Companies --
+                                 only with GETRO_XLSX=1 (off since 2026-12-20)
+  getro_jobs_pdl_only.csv        with the workbook, and only if the deduped
+                                 total exceeds Excel's row limit: jobs listed
+                                 solely on People Data Labs move here and the
+                                 workbook keeps the rest.
 
 Memory notes: rows are fixed-index lists (not dicts) and every repeated string
 is interned via one memo dict — ~2.15M raw rows fit a 16GB machine.
@@ -191,6 +193,18 @@ def main():
         for r in rows:
             w.writerow(r[:N])
     print(f"wrote {OUT_CSV}", flush=True)
+
+    # THE WORKBOOK IS OFF BY DEFAULT as of 2026-12-20, like All_Jobs
+    # (ALL_JOBS_XLSX) and portals (PORTALS_XLSX).  Nothing opens
+    # Getro_All_Jobs_<date>.xlsx (grep 2026-12-20), and it cost ~175 MB of disk
+    # and ~2.6 of the step's ~4 min a night (12-18: CSV at +77 s, xlsx at
+    # +243 s).  getro_jobs_pdl_only.csv only holds the rows that overflow the
+    # workbook and has no reader either.  Downstream reads OUT_CSV
+    # (all_jobs_build).  GETRO_XLSX=1 brings both back for one run.
+    if os.environ.get("GETRO_XLSX") != "1":
+        print(f"skipping {os.path.basename(OUT_XLSX)} (GETRO_XLSX=1 to write it) — "
+              f"{len(rows):,} rows are in {os.path.basename(OUT_CSV)}", flush=True)
+        return
 
     # ---- split decision for the workbook
     pdl_only = []

@@ -31,10 +31,12 @@ LOCAL=tools/denylist.local.txt
 strip "$WARN" > "$TMP/warn"
 if [ -s tools/allowlist.txt ]; then strip tools/allowlist.txt > "$TMP/allow"; else : > "$TMP/allow"; fi
 # An empty pattern file makes grep match everything, so guard it.
-sift() { python3 "$ROOT/tools/_sift.py" "$TMP/deny" "$TMP/allow" || true; }
+cat "$TMP/allow" > "$TMP/allow.history"
+[ -f tools/allowlist.history.txt ] && strip tools/allowlist.history.txt >> "$TMP/allow.history"
+sift() { python3 "$ROOT/tools/_sift.py" "$TMP/deny" "${1:-$TMP/allow}" || true; }
 
 # The list files are the one place these strings may legally appear.
-EXCL='^\(tools/denylist\.txt\|tools/warnlist\.txt\|tools/allowlist\.txt\|tools/denylist\.local\.txt\|tools/scan_secrets\.sh\)$'
+EXCL='^\(tools/denylist\.txt\|tools/warnlist\.txt\|tools/allowlist\.txt\|tools/allowlist\.history\.txt\|tools/denylist\.local\.txt\|tools/scan_secrets\.sh\)$'
 
 files() {
   if [ -d .git ]; then git ls-files; else find . -type f | sed 's|^\./||'; fi \
@@ -120,7 +122,7 @@ if [ "$SCAN_HISTORY" = 1 ] && [ -d .git ] && git rev-parse HEAD >/dev/null 2>&1;
   echo "== scanning git history =="
   if git log -p --format= --all -- . ':(exclude)tools/denylist.txt' \
      ':(exclude)tools/warnlist.txt' ':(exclude)tools/scan_secrets.sh' \
-     2>/dev/null | grep -IEni -f "$TMP/deny" | sift > "$TMP/hhits"; [ -s "$TMP/hhits" ]; then
+     2>/dev/null | grep -IEni -f "$TMP/deny" | sift "$TMP/allow.history" > "$TMP/hhits"; [ -s "$TMP/hhits" ]; then
     echo "FAIL: denylisted content in git history ($(wc -l < "$TMP/hhits" | tr -d ' ') lines):"
     head -10 "$TMP/hhits" | sed 's/^/      /'
     echo "      (history cannot be edited in place -- rebuild the repo)"

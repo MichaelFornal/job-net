@@ -51,12 +51,14 @@ from openpyxl.formatting.rule import FormulaRule
 from openpyxl.utils import get_column_letter
 
 import all_jobs_build as ajb
+import baseline_io
 # The US test.  Deliberately NOT the US_HINT regex that ai_ma_remote.py:49 and
 # startup_build.py:272 both carry: that one puts [A-Z]{2} inside a (?i) group,
 # so ", on" (Ontario), ", bc" and ", nsw" all read as US.  us_basis is
 # case-sensitive on abbreviations, checks membership in the real state set, and
 # returns WHY a row qualified so the sheet can show its own evidence.
 from remote_us_classify import us_basis
+from us_geo import has_remote_word
 # The only importable, pure AI tiering/banding in the repo — ai_jobs_filter's
 # own version is inline in its main().  band_of is ASCENDING (1 = strongest);
 # do not mix it with vet_build.ai_band, which is a different regex set numbered
@@ -97,8 +99,35 @@ def _newest_baseline():
     The date pairs with SINCE below, which is read off the chosen file rather
     than frozen, for the same reason.
     """
-    hits = sorted(glob.glob(os.path.join(BASE, "baseline_job_keys_*.jsonl")))
-    return hits[-1] if hits else ""
+    hits = baseline_io.list_baselines(BASE)     # .jsonl or .jsonl.gz
+    return hits[-1][1] if hits else ""
+
+
+RETURNER_WINDOW = 3     # a key is new only if absent from the last 3 baselines
+
+
+def baseline_chain(base, newest, n=RETURNER_WINDOW):
+    """[newest, previous, ...] -- FILE plus up to n-1 baselines dated before it."""
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", os.path.basename(newest))
+    day = m.group(1) if m else "9999-99-99"
+    older = [p for d, p in baseline_io.list_baselines(base) if d < day]
+    return [newest] + older[::-1][:n - 1]
+
+
+def split_returners(unseen, older_paths):
+    """unseen: keys absent from the newest baseline.  Stream each older baseline
+    and pull out those it holds (returners: paging churn, not new hiring).  Only
+    the small candidate set is held in memory, never a second 7.7M-key set.
+    Returns (genuinely_new, returners)."""
+    returners = set()
+    for p in older_paths:
+        rest = unseen - returners
+        if not rest:
+            break
+        for k in baseline_io.open_json_keys(p):
+            if k in rest:
+                returners.add(k)
+    return unseen - returners, returners
 
 
 BASELINE = _argval("--baseline", _newest_baseline())
@@ -168,7 +197,36 @@ REFRESHED = {s.strip() for s in _argval(
     # before they ever produce a new row -- which is how the previous
     # derivation decayed.
     "jobspresso,dynamitejobs,justremote,"            # smallremote_fetch.py
-    "authenticjobs,pythonorg,larajobs,elixirjobs"    # nicheboards fetcher
+    "authenticjobs,pythonorg,larajobs,elixirjobs,"   # nicheboards fetcher
+    # Added 2026-09-30, the same decay a third time: the web-sweep channels
+    # went into nicheboards_fetch.py and the new staffing_fetch.py, and their
+    # first chain run read 5,810 "not re-fetched" rows (aiengineerjobs 2,205 /
+    # aijobsmap 1,865 / aijobs 1,740).  dice and roberthalf are listed before
+    # they produce a row.  A new per-board `source` needs a line HERE.
+    "aijobs,aijobsmap,aiengineerjobs,"               # nicheboards, web sweep
+    "dice,roberthalf,"                               # staffing_fetch.py
+    # Added 2026-10-05: workable_dir_fetch.py (the slug layer's Workable
+    # directory feed) writes source `workable-dir`, not `workable`; its first
+    # read here was 12,711 "not re-fetched" rows, all of them real.
+    "workable-dir,"                                  # workable_dir_fetch.py
+    # Added 2026-10-23: workable_feed_fetch.py (Workable's XML syndication
+    # feed) writes source `workable-feed`, listed before its first row.
+    "workable-feed,"                                 # workable_feed_fetch.py
+    # Added 2026-11-12, the same decay a fifth time.  paylocity rejoined
+    # run_all's refresh scopes on 2026-11-10 (it had been frozen since 09-16)
+    # and read 10,481 "not re-fetched" rows on 11-11; the eight NPO sector
+    # boards fetch again inside stale_feeds_refresh.sh since 601ac6d and read
+    # 6,603 on 11-12.  Names enumerated from contract_norm/npo_*.jsonl.
+    "paylocity,"                                     # atstail_fetch.py
+    # Added 2026-11-18 (Plan 3): one line per new source, before its first row.
+    "nlx,builtin,"                                   # nlx_fetch / builtin_fetch
+    "amazon,apple,"                                  # bigtech_fetch.py
+    "simplify,wellfound,"                            # startupboards_fetch.py
+    "sitemap,"                                       # sitemap_jobs_fetch.py
+    "clearcompany,isolvedhire,healthcaresource,"     # atstail_fetch.py
+    "adpmyjobs,peopleclick,"                         # atstail_fetch.py
+    "npo-80000hours,npo-chronicle,npo-foundationlist,npo-idealist,"
+    "npo-impactpool,npo-insidehighered,npo-philanthropy,npo-workforgood"
 ).split(",") if s.strip()}
 
 COLUMNS = ["new_type"] + ajb.COLUMNS
@@ -192,10 +250,11 @@ BUCKET_RANK = {"MA local": 0, "Remote": 1}
 
 
 def is_remote(row):
-    """ajb.is_remote, shifted for the leading new_type column."""
+    """ajb.is_remote, shifted for the leading new_type column (the same
+    us_geo.has_remote_word vocabulary on the location)."""
     return (row[IDX["remote"] + 1] == "True"
             or row[IDX["work_mode"] + 1] == "Remote"
-            or "remote" in (row[IDX["location"] + 1] or "").lower())
+            or has_remote_word(row[IDX["location"] + 1]))
 
 
 def geo_of(row):
@@ -369,8 +428,7 @@ def main():
         sys.exit(f"baseline key snapshot missing: {BASELINE}")
     print(f"loading baseline keys from {os.path.basename(BASELINE)} ...",
           flush=True)
-    with open(BASELINE, encoding="utf-8") as f:
-        seen = {json.loads(ln) for ln in f if ln.strip()}
+    seen = set(baseline_io.open_json_keys(BASELINE))
     seen.discard("")
     print(f"  {len(seen):,} baseline job_keys", flush=True)
 
@@ -401,8 +459,28 @@ def main():
                 continue
             if k not in seen:
                 kept.append(row)
+    # Returner rule: new vs the newest baseline AND absent from the two before
+    # it.  Keys that were in an older baseline and dropped out of the newest are
+    # paging churn (himalayas etc.), not postings.  Used to be a hand correction.
+    chain = baseline_chain(BASE, BASELINE)
+    returners_by_source = {}
+    if len(chain) > 1 and kept:
+        si = IDX["source"]
+        unseen = {r[ki] for r in kept}
+        genuinely_new, returners = split_returners(unseen, chain[1:])
+        if returners:
+            for r in kept:
+                if r[ki] in returners:
+                    s_ = r[si] if len(r) > si else ""
+                    returners_by_source[s_] = returners_by_source.get(s_, 0) + 1
+            kept = [r for r in kept if r[ki] not in returners]
+    n_ret = sum(returners_by_source.values())
     print(f"master: {total:,} rows, {len(kept):,} new, "
-          f"{nokey:,} with no key", flush=True)
+          f"{nokey:,} with no key; {n_ret:,} returners dropped "
+          f"(checked {len(chain) - 1} older baselines)", flush=True)
+    print(f"returners by source: "
+          f"{dict(sorted(returners_by_source.items(), key=lambda x: -x[1]))}",
+          flush=True)
 
     # A diff this large would mean the key stopped being stable, not that the
     # world posted a million jobs overnight.  Say so rather than shipping it

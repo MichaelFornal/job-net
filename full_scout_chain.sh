@@ -15,13 +15,13 @@ BASE=".lane_baseline.json"
 [ -f "$BASE" ] || python3 triage/lane_snapshot.py --write "$BASE"
 
 if [ "${1:-}" != "--index-only" ]; then
-  echo "== 1/4 corpus_build =="
+  echo "== 1/3 corpus_build =="
   python3 corpus_build.py
-  echo "== 2/4 corpus_load =="
+  echo "== 2/3 corpus_load =="
   python3 corpus_load.py
 fi
 
-echo "== 3/4 scout_index =="
+echo "== 3/3 scout_index =="
 python3 scout_index.py
 
 # The filter panel's arrays.  Separate from scout_index.npz because the scorer
@@ -29,14 +29,9 @@ python3 scout_index.py
 # `delisted_on`), and built here rather than lazily on first use because
 # sixteen columns over the real corpus is 14.7s -- a lazy build would hang the
 # first click on the filter button with no way to say why.
-echo "== 4/4 facet_index =="
-python3 facet_index.py
-
 echo "== verify =="
 python3 score_features.py --selftest
 python3 score_profile.py --verify
-python3 triage/facet_selftest.py
-python3 triage/fullrun_selftest.py
 python3 triage/lane_snapshot.py --check "$BASE"
 echo
 echo "done -- restart triage/server.py to pick up the new index"

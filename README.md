@@ -2,12 +2,12 @@
 
 [![ci](https://github.com/MichaelFornal/job-net/actions/workflows/ci.yml/badge.svg)](https://github.com/MichaelFornal/job-net/actions/workflows/ci.yml)
 
-A job-market crawler and triage system. It harvests postings from **43
-applicant-tracking systems**, merges them into one deduplicated corpus, tracks
+A job-market crawler and triage system. It harvests postings with **54
+fetchers** covering applicant-tracking systems and job boards, merges them into one deduplicated corpus, tracks
 how much it should trust each posting's date, and serves the result as a
 keyboard-driven review app.
 
-**~66,000 lines of Python. Four third-party dependencies.** Everything else is
+**~105,000 lines of Python, about 11,000 of them tests. Four third-party dependencies.** Everything else is
 the standard library: `sqlite3` for storage, `http.server` for the web app,
 `concurrent.futures` for the crawlers.
 
@@ -19,13 +19,14 @@ the `why` line on each card is the same arithmetic, so it moves with them.*
 
 | | |
 |---|---|
-| Crawlers | 43 fetchers, 21 board-discovery / liveness probes |
-| Corpus | 6,940,011 unique postings after dedupe in the private deployment *(counted 2026-10-08)* |
-| Boards | 139,935 job boards read in the private deployment *(counted 2026-10-08)* |
-| Dedupe | 3-tier key; URL canonicalization across 38 ATS host patterns |
+| Crawlers | 54 fetchers, 23 board-discovery / liveness probes |
+| Corpus | 8,127,143 unique postings, from 14,787,756 collected, in the private deployment *(counted 2026-12-21; rolling 90-day window)* |
+| Boards | 144,100 job boards read in the private deployment *(counted 2026-12-21)* |
+| Dedupe | 3-tier key; the canonical key parses 24 ATS platforms out of an apply URL |
+| Orchestrator | one declared dependency graph, resource pools, per-step deadlines, resume after a crash |
 | Triage app | 28 lanes, vanilla JS, no build step, stdlib HTTP server |
 | Scoring | 65 orthogonal features, re-ranked in one matrix multiply |
-| Tests | 265 assertions + a synthetic-corpus end-to-end suite |
+| Tests | 255 assertions + a synthetic-corpus end-to-end suite |
 | Dependencies | `requests`, `openpyxl`, `numpy`, `defusedxml` |
 
 > The corpus itself is not in this repo — it is multi-GB and is *reproduced* by
@@ -66,7 +67,7 @@ make test
 ```mermaid
 flowchart LR
   D["**discover**<br/>Wayback CDX sweeps<br/>corpus mining, live probes"]
-  F["**fetch**<br/>43 crawlers<br/>one row contract"]
+  F["**fetch**<br/>54 fetchers<br/>one row contract"]
   M["**merge**<br/>3-tier dedupe<br/>date provenance"]
   T["**triage**<br/>SQLite + lanes<br/>keyboard review"]
   S["**score**<br/>65 features<br/>weights at query time"]
@@ -74,20 +75,29 @@ flowchart LR
   M --> S --> T
 ```
 
-**discover** — you cannot crawl a board you do not know exists. Three
+**discover** — you cannot crawl a board you do not know exists. Several
 independent channels find them: Wayback CDX sweeps over a declarative registry
 of ATS apex domains (`slug_common.py`), mining tenant ids out of the finished
 corpus's apply URLs (`ats_mine_tenants.py`), and an open-ended host census that
 reports what is in the corpus *minus* what already has a crawler
 (`host_census.py`) — so an unpiped platform shows up as a gap instead of
-staying invisible.
+staying invisible. Newer channels read Common Crawl's index directly
+(`cc_shards.py`) and resolve an employer's own careers page to the ATS behind it
+(`careers_resolve.py`).
 
-**fetch** — 43 crawlers, each writing append-only JSONL against one normalized
-row contract (`contract_common.py`). 49 modules import it; that shared shape is
+**fetch** — 54 fetchers, each writing JSONL against one normalized
+row contract (`contract_common.py`). 69 modules import it; that shared shape is
 the only reason a single dedupe pass downstream can merge them. What is
 deliberately *not* shared is the rate policy: every ATS gets its own throttle,
 because they have different limits and one global budget would be wrong for all
 of them.
+
+**orchestrate** — `run_all.py` declares the night as a table of steps and
+`jb_dag.py` runs it: dependencies, named resource pools, a deadline for every
+step, and a resume that knows which steps finished. A step that exits 0 but
+fetched nothing is flagged, not trusted. The previous engine is kept as a
+fallback, and `run_all_dag_selftest.py` runs the same night under both and
+compares what happened.
 
 **merge** — `all_jobs_build.py` collapses the sources on a 3-tier key: a
 canonical `ats|platform|org|id` parsed from the apply URL where one can be
@@ -112,7 +122,7 @@ SQL one, are asserted to agree exactly (`score_profile.py --verify`).
 ## The engineering notes
 
 The most useful thing here is probably not the code — it is
-**[docs/notes/](docs/notes/index.md)**: eleven write-ups of things that broke
+**[docs/notes/](docs/notes/index.md)**: ten write-ups of things that broke
 in production, each with the measurement that found it and the invariant that
 fixed it.
 
@@ -142,13 +152,18 @@ are where you would put your own.
 ## Testing
 
 ```sh
-python3 triage/selftest.py         # 265 assertions over load / carry-forward / lanes
+python3 triage/selftest.py         # 255 assertions over load / carry-forward / lanes
 python3 triage/scout_selftest.py   # corpus -> index -> score -> cards, end to end
 python3 score_profile.py --verify  # the numpy path must equal the SQL definition
 ```
 
+The crawler half has its own suites, all offline: `make -j4 test-crawlers` covers
+the step engine, the supervisor's safety rails, robots.txt handling, geography
+parsing, date carry-forward, and the guards that keep a hostile posting link or
+sitemap from reaching the browser or the local network.
+
 Every suite builds synthetic data in a temp directory. `triage/selftest.py`
-skips six assertions that need the statistical shape of a real corpus cut and
+skips five assertions that need the statistical shape of a real corpus cut and
 says which — a skipped assertion still states what it would check.
 
 ## Responsible use
@@ -159,7 +174,8 @@ solve captchas, or read anything it was not served. Every crawler rate-limits
 per platform and backs off on 429, and the backoff decays rather than
 ratcheting. No applicant data is collected; the only personal information
 anywhere in the pipeline is your own search preferences, in a file that is
-gitignored.
+gitignored. A site that answers with a bot challenge is recorded as refused, not
+worked around.
 
 Harvested board and tenant inventories are deliberately **not** published here.
 The discovery *method* is, and it reproduces them.
@@ -170,6 +186,11 @@ No type hints, no packaging — modules sit flat at the root and import each
 other by name. Tests are hand-rolled `ok()`-and-exit-code scripts rather than
 pytest. That is a real trade and it is visible: the effort went into measuring
 behaviour and writing down why, not into ceremony.
+
+This is a curated export of a private working tree. Three optional discovery
+steps in `run_all.py` name scripts that are not published here
+(`slug_guess.py`, `stale_boards.py`, `discover_standing.py`), and the triage app
+is at an earlier revision than the crawlers.
 
 ## License
 

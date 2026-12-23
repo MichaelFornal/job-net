@@ -106,6 +106,31 @@ AI_LABELING = re.compile(
     r"(?i)\b(?:trainer|annotator|labell?er|rater|tutor|transcriber)s?\b")
 
 
+# AI BUSINESS ROLES, added 2026-11-10.  combo_hit pairs an AI token with a
+# TECHNICAL noun only, and ADJ needs the noun right after "AI" -- so "AI
+# Deployment Strategist", "AI Product Manager", "AI Enablement Manager",
+# "Director of AI Transformation", "Senior Manager, AI Adoption" carried no
+# band at all.  Measured on the 11-10 triage.db: 7,143 undecided MA/US titles
+# with a bare "AI" and no ai_band, 5,704 of them in no targeted lane.  His own
+# decisions approve AI enablement/adoption 47%, AI consultant/strategist 47%,
+# AI PM 27% -- the families this rule is for.  Lands in the AI-ML adjacent
+# tier (band 4), so it widens "AI any" without touching the AI 1-2 lane.
+AI_BIZ_NOUN = re.compile(r"""(?ix)
+    \bstrateg(?:ist|y)\b | \bmanager\b | \blead\b | \bproduct\b |
+    \bdeployment\b | \benablement\b | \badoption\b | \bconsultant\b |
+    \banalyst\b | \bspecialist\b | \btransformation\b | \bgovernance\b |
+    \bsolutions?\b | \boperations\b | \bprogram\b | \bdirector\b |
+    \bhead\b | \bchampion\b | \bevangelist\b | \badvisor\b
+""")
+
+
+def biz_hit(title):
+    """AI token + a business role noun, in either order, at any distance."""
+    if AI_LABELING.search(title) or not AI_BIZ_NOUN.search(title):
+        return None
+    return AI_TOKEN.search(title)
+
+
 def combo_hit(title):
     """Match on the AI token when a title pairs one with a role noun, else None.
 

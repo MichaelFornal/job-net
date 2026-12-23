@@ -37,6 +37,7 @@ import time
 import requests
 
 import slug_common as sc
+import candidates_common as cnd
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 SMOKE = int(os.environ.get("SMOKE") or 0)
@@ -205,12 +206,14 @@ def main(argv=None):
         print("  (cdx skipped)", flush=True)
 
     rows = sorted(cands)
+    _prev = cnd.snapshot(OUT_CSV)
     with open(OUT_CSV, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["uuid", "name_hint", "sources"])
         for uu in rows:
             w.writerow([uu, cands[uu]["name"],
                         "|".join(sorted(cands[uu]["sources"]))])
+    cnd.readmit(OUT_CSV, _prev, ('uuid',))
     sc.save_state(STATE_JSON, state)
     raw = sum(state.get("pages_done", {}).values())
     print("%d raw wayback rows -> %d candidates -> %s"

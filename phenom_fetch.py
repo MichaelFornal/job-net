@@ -96,6 +96,16 @@ Env knobs
   PHENOM_MAX_ROWS=n     per-board safety cap (default 50000)
   PHENOM_BOARDS=a,b     restrict to these board ids (smoke tests)
   PHENOM_LIMIT=n        only the n biggest pending boards (smoke tests)
+  RUN_ALL_RUN_ID=id     run_all's run id.  A different id than state["__run_id"]
+                        = NEW run (drop "done"/"err", keep dead + __last_ok);
+                        the same id = supervised retry (resume).  A hand run
+                        with no id always resumes: to force a fresh one, set
+                        RUN_ALL_RUN_ID=<anything new> (or delete the state file).
+
+Rows are written to OUT+".part" and folded in board-scoped
+(cc.merge_board_scoped), so a board the budget did not reach keeps its last
+rows.  If a part is left behind AND cannot be merged (low disk), the run
+exits 1 without fetching.
 
 Output: contract_norm/phenom.jsonl (or phenom_all.jsonl with KEEP_ALL).
 """
@@ -103,6 +113,7 @@ import collections
 import csv
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -111,6 +122,8 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 import contract_common as cc
+import state_refresh
+
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 TENANT_CSV = os.path.join(BASE, "tenants", "phenom.csv")
@@ -120,6 +133,10 @@ KEEP_ALL = os.environ.get("PHENOM_KEEP_ALL") == "1"
 CLASSIFY = cc.classify_any if KEEP_ALL else cc.classify
 OUT_NAME = "phenom_all.jsonl" if KEEP_ALL else "phenom.jsonl"
 OUT_PATH = os.path.join(cc.NORM_DIR, OUT_NAME)
+# This run's rows land here and are folded into OUT_PATH board-scoped
+# (cc.merge_board_scoped), so a board the budget did not reach keeps the rows
+# the last run wrote for it instead of vanishing from the output.
+PART = OUT_PATH + ".part"
 
 RPS = float(os.environ.get("PHENOM_RPS", "5"))
 WORKERS = int(os.environ.get("PHENOM_WORKERS", "8"))
@@ -246,8 +263,17 @@ def post_page(s, host, frm, sf=None):
             # careers.aerotek.com and careers.mlaresources.com now answer, and
             # believing "0 jobs" instead is what hid the outage for weeks.
             # Every other connection error is a blip and stays transient.
+            #
+            # BUT only while the resolver demonstrably works: on macOS an
+            # offline machine raises this exact error for every host, and
+            # believing it would mark every pending board dead and delete
+            # its rows.  No control lookup => it is the network, not the host.
             if "NameResolutionError" in str(e) or "nodename" in str(e):
-                raise Dead("dns-nxdomain")
+                if cc.dns_control_ok():
+                    raise Dead("dns-nxdomain")
+                last = "offline"
+                time.sleep(2 * (attempt + 1))
+                continue
             last = type(e).__name__
             time.sleep(2 * (attempt + 1))
             continue
@@ -543,6 +569,10 @@ _dead_reasons = collections.Counter()
 _deadline = [0.0]
 _capped = []
 _window_closed = []
+_zero = set()          # boards that came back clean with seen == 0 raw postings
+_drift = set()         # seen > 0 but kept == 0: never dropped
+_died = set()          # boards THIS run marked dead (an expired dead: mark still
+                       # sitting in state, unreached, is not a new death)
 
 
 def fetch_board(rec, out):
@@ -575,10 +605,70 @@ def fetch_board(rec, out):
         s.close()
 
 
+def _dead_settled(v, board=None, today=None):
+    """A dead: mark still inside its shelf life (state_refresh.settled_dead, the
+    same per-key 7-13 day TTL the other families use; an undated legacy mark is
+    due once).  RETIRED boards never expire: they left the platform."""
+    if not (isinstance(v, str) and v.startswith("dead:")):
+        return False
+    return board in RETIRED or state_refresh.settled_dead(v, today=today, key=board)
+
+
+def _is_settled(v, board=None, today=None):
+    """A board mark that means "do not fetch it again this run"."""
+    return isinstance(v, str) and (v == "done" or _dead_settled(v, board, today))
+
+
+def apply_run_id(state, rid, today=None):
+    """(fresh, state).  A run id that differs from state["__run_id"] is a NEW
+    run: "done" and "err:" marks are dropped (every board is due again), and so
+    is a dead: mark past its shelf life; live dead: marks and the per-board
+    last-success dates survive.  The same id is a supervised retry of the same
+    run and resumes.  No id (a hand run) never wipes anything: it resumes."""
+    if rid and state.get("__run_id") != rid:
+        keep = {k: v for k, v in state.items()
+                if k == "__last_ok" or _dead_settled(v, k, today)}
+        keep["__run_id"] = rid
+        return True, keep
+    return False, state
+
+
+def order_pending(boards, state):
+    """Boards still due, oldest last success first (never succeeded = first),
+    ties broken by size (rec[5]) descending.  With a wall-clock budget the
+    boards that went longest unrefreshed must start first, or the same big
+    boards win every run and the tail is never reached."""
+    last = state.get("__last_ok") or {}
+    pend = [b for b in boards if not _is_settled(state.get(b[0]), b[0])]
+    pend.sort(key=lambda b: (last.get(b[0], ""), -b[5]))
+    return pend
+
+
+def drop_board_rows(path, boards):
+    """Remove every row of `boards` from the JSONL at `path` (atomic).  A board
+    that just died must not keep the rows of its last good run."""
+    if not boards or not os.path.exists(path):
+        return 0
+    import json
+    gone, tmp = 0, path + ".tmp"
+    with open(path, encoding="utf-8", errors="replace") as f, \
+            open(tmp, "w", encoding="utf-8") as dst:
+        for line in f:
+            try:
+                if (json.loads(line).get("board") or "") in boards:
+                    gone += 1
+                    continue
+            except ValueError:
+                pass
+            dst.write(line)
+    os.replace(tmp, path)
+    return gone
+
+
 def work(rec, out, state):
     board = rec[0]
     st = state.get(board)
-    if isinstance(st, str) and (st == "done" or st.startswith("dead:")):
+    if _is_settled(st, board):
         return
     if _deadline[0] and time.time() > _deadline[0]:
         return                      # budget gone: leave it PENDING
@@ -586,7 +676,8 @@ def work(rec, out, state):
         kept, seen = fetch_board(rec, out)
     except Dead as e:
         with _lock:
-            state[board] = "dead:%s" % e.reason
+            state[board] = state_refresh.dead_mark(e.reason, state_refresh.now_iso())
+            _died.add(board)
             _counts["dead"] += 1
             _dead_reasons[e.reason] += 1
             print("  phenom %-22s DEAD %s" % (board, e.reason), flush=True)
@@ -608,6 +699,14 @@ def work(rec, out, state):
         return
     with _lock:
         state[board] = "done"
+        if seen == 0:
+            _zero.add(board)          # genuinely empty: no raw postings at all
+        elif kept == 0:
+            _drift.add(board)         # postings came back, none normalised
+            print("  !! phenom %s: %d postings fetched but 0 kept -- possible "
+                  "parse/field drift; its old rows are KEPT" % (board, seen),
+                  flush=True)
+        state.setdefault("__last_ok", {})[board] = state_refresh.now_iso()[:10]
         _counts["done"] += 1
         _counts["rows"] += kept
         _counts["seen"] += seen
@@ -616,6 +715,9 @@ def work(rec, out, state):
 
 
 def main():
+    _zero.clear()
+    _drift.clear()
+    _died.clear()
     boards = load_boards()
     if ONLY:
         boards = [b for b in boards if b[0] in ONLY]
@@ -624,23 +726,14 @@ def main():
     for b, why in RETIRED.items():
         state.setdefault(b, why)
 
-    # run_all.py truncates the output before each refresh (see its `pre=`), so
-    # an empty output file means a NEW run and every "done" from the previous
-    # one is stale.  dead: entries are kept — a retired board does not come
-    # back, and re-probing it every run is the cost this state file exists to
-    # avoid.  err: entries are pending by construction.
-    fresh = not os.path.exists(OUT_PATH) or os.path.getsize(OUT_PATH) == 0
-    if fresh:
-        state = {k: v for k, v in state.items()
-                 if isinstance(v, str) and v.startswith("dead:")}
+    # Fresh vs resume comes from the RUN ID run_all exports, not from the
+    # output being empty: the output is no longer truncated (board-scoped merge
+    # keeps unreached boards' rows), so an empty file can no longer mean "new
+    # run".  dead: entries are kept -- a retired board does not come back, and
+    # re-probing it every run is the cost this state file exists to avoid.
+    fresh, state = apply_run_id(state, os.environ.get("RUN_ALL_RUN_ID", ""))
 
-    pending = [b for b in boards
-               if not (isinstance(state.get(b[0]), str)
-                       and (state[b[0]] == "done"
-                            or state[b[0]].startswith("dead:")))]
-    # Biggest boards first: with a wall-clock budget the expensive boards must
-    # start early or they are the ones that never finish.
-    pending.sort(key=lambda b: -b[5])
+    pending = order_pending(boards, state)
     if LIMIT:
         pending = pending[:LIMIT]
 
@@ -652,18 +745,53 @@ def main():
              ", budget %.0fmin" % BUDGET_MIN if BUDGET_MIN else ""),
           flush=True)
 
-    out = cc.Writer(OUT_PATH)
+    # Fold a part left behind by a killed run BEFORE reopening it, so the part
+    # this run builds is exactly one generation (see cc.merge_board_scoped).
+    cc.merge_board_scoped(OUT_PATH, PART)
+    if os.path.exists(PART) and os.path.getsize(PART):
+        print("phenom: %s is left over and could not be merged (disk?); "
+              "refusing to append onto it -- exiting 1 without fetching"
+              % PART, flush=True)
+        return 1
+    try:
+        signal.signal(signal.SIGTERM, lambda *a: sys.exit(143))   # run finally
+    except ValueError:                       # not the main thread (tests)
+        pass
+    out = cc.Writer(PART)
     t0 = time.time()
     try:
         with ThreadPoolExecutor(max_workers=WORKERS) as ex:
             list(ex.map(lambda r: work(r, out, state), pending))
     finally:
         out.close()
+        newly_dead = {b for b in _died
+                      if isinstance(state.get(b), str)
+                      and state[b].startswith("dead:")
+                      and b not in RETIRED}
+        attempted = _counts["done"] + _counts["dead"] + _counts["err"]
+        empty = set(_zero)
+        # One guard over dead AND empty together: a dead network or a parser
+        # fault produces either, and a real retirement wave never looks big.
+        if len(newly_dead | empty) > max(5, 0.2 * attempted):
+            print("!! phenom: %d dead + %d empty of %d attempted boards -- far "
+                  "above normal; treating it as an outage/parse fault, NOT "
+                  "dropping any rows; marks converted to err: (retried next "
+                  "run)" % (len(newly_dead), len(empty), attempted), flush=True)
+            for bd in newly_dead:
+                state[bd] = "err:mass-dead-suspect"
+            for bd in empty:
+                state[bd] = "err:mass-empty-suspect"
+            newly_dead, empty = set(), set()
+        # State first: the leftover part is folded in on the next way in, so a
+        # kill during the merge below loses nothing.
         cc.save_state(STATE_PATH, state)
-        left = [b[0] for b in boards
-                if not (isinstance(state.get(b[0]), str)
-                        and (state[b[0]] == "done"
-                             or state[b[0]].startswith("dead:")))]
+        kept, added = cc.merge_board_scoped(OUT_PATH, PART)
+        gone = drop_board_rows(OUT_PATH, newly_dead | empty)
+        print("phenom: merged %d new row(s) over %d kept; %d row(s) of %d "
+              "dead/empty board(s) dropped" % (added, kept, gone,
+                                              len(newly_dead | empty)),
+              flush=True)
+        left = [b[0] for b in boards if not _is_settled(state.get(b[0]), b[0])]
         for board, cap in _capped:
             print("  CAP %s stopped at %d rows (raise PHENOM_MAX_ROWS)"
                   % (board, cap))
