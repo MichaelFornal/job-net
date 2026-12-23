@@ -1,4 +1,4 @@
-# Four dependencies for ~66,000 lines.  Everything else is the standard
+# Four dependencies for ~105,000 lines.  Everything else is the standard
 # library: sqlite3 for storage, http.server for the web app, urllib and
 # concurrent.futures for the crawlers, csv for the corpus.
 #
